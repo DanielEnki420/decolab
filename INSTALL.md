@@ -95,7 +95,7 @@ sudo mkdir -p /opt/decolab && sudo chown "$USER": /opt/decolab
 git clone https://github.com/DanielEnki420/decolab.git /opt/decolab
 cd /opt/decolab
 git tag                 # the releases
-git checkout v0.3.0     # or the newest of them
+git checkout v0.3.1     # or the newest of them
 ```
 
 `/opt/decolab` must belong to you and must not be writable by anyone else:

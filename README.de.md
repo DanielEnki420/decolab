@@ -15,7 +15,7 @@ Off-Site-Kopie zurückgeholt ([Einzelheiten](README.md#what-is-read-back)).
 Wächter prüfen, ob jeder Dienst seine Arbeit tut, nicht nur, ob der Container
 läuft. Die Voreinstellungen sind gehärtet, das Dashboard ist im Art-Deco-Stil.
 
-> **Stand: frühe Fassung (v0.3.0).** Das Projekt wird aus
+> **Stand: frühe Fassung (v0.3.1).** Das Projekt wird aus
 > einem privaten Homelab herausgelöst, das täglich im Einsatz ist. Bis zur
 > Version 1.0 ändert sich noch viel: erst auf einem Ersatz-Pi ausprobieren.
 > Nur arm64 (Raspberry Pi 5).

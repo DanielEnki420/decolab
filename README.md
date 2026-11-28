@@ -11,7 +11,7 @@ selected service backups on trial and checks them ([what exactly](#what-is-read-
 Monitors check that each service does its job, not only that the container is
 up. Defaults are hardened. The dashboard has an Art Deco look.
 
-> **Status: early (v0.3.0).** The project is extracted
+> **Status: early (v0.3.1).** The project is extracted
 > from a private homelab that runs in daily use. Until version 1.0,
 > expect breaking changes, and test it on a spare Pi. **arm64 only**
 > (Raspberry Pi 5).

@@ -11,6 +11,7 @@
 #   decolab_stacks            stacks of this installation, in start order
 #   decolab_compose STACK ARGS...   docker compose for STACK (core, immich, ...);
 #                                   COMPOSE_TIMEOUT_S limits how long it may take
+#   compose_plan STACK        containers whose image is not the compose file's
 #   compose_wait_healthy WAIT SETTLE STEP NAME...   until healthy (see below)
 
 # decolab_stacks - core first, Uptime Kuma last: it joins the other stacks'
@@ -51,6 +52,24 @@ decolab_compose() {
   else
     docker "${args[@]}" "$@"
   fi
+}
+
+# compose_plan STACK - "STACK CONTAINER WANTED RUNNING" for every service whose
+# container does not run the image of the compose file; RUNNING is "-" when
+# there is no such container. Nothing when everything matches. Fails when the
+# compose file cannot be read. update.sh recreates what it lists, after a
+# backup; install.sh leaves a stack it lists to update.sh. One function for
+# both: if two copies drifted apart, an image could change without a backup.
+compose_plan() {
+  local json name image running
+  json=$(decolab_compose "$1" config --format json 2>/dev/null) || return 1
+  while read -r name image; do
+    [ -n "$name" ] || continue
+    running=$(docker inspect -f '{{.Config.Image}}' "$name" 2>/dev/null) || running=-
+    [ "$running" = "$image" ] || printf '%s %s %s %s\n' "$1" "$name" "$image" "${running:--}"
+  done < <(printf '%s' "$json" | python3 -I -c 'import json, sys
+for k, v in json.load(sys.stdin).get("services", {}).items():
+    print(v.get("container_name", k), v.get("image", ""))' 2>/dev/null)
 }
 
 # compose_wait_healthy WAIT_S SETTLE_S STEP_S NAME... - waits for each

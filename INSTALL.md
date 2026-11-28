@@ -294,8 +294,10 @@ you run now, and refuses an unsigned tag or another key: root runs scripts
 from this checkout, so nothing unsigned may get there. A new release key
 arrives the same way, inside a release signed by the old one.
 
-`update.sh` checks everything first and pulls every image before it touches
-anything. It makes a backup if the last one is older than 6 hours, then
+`install.sh` puts the release's host files in place, but leaves running
+containers whose image changes alone: it pulls them and names them for
+`update.sh`. `update.sh` checks everything first and pulls every image before
+it touches anything. It makes a backup if the last one is older than 6 hours, then
 recreates only the containers whose image changed. It waits until each one is
 healthy and deletes no image: the old ones are the way back. After a database
 migration (Immich, Vaultwarden, Kuma) the way back is the backup, not the old

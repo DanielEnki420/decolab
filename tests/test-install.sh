@@ -271,6 +271,35 @@ check "runs" 0 "0 change(s)" -- inst
 same "  same files, same content, same modes" "$(tree)" "$before"
 check "  not a single new or update line" 1 "" -- sh -c "printf '%s' \"\$1\" | grep -E '^  (new|update|write|enabled) '" _ "$out"
 
+echo "a new release: images that change are update.sh's (a backup first)"
+# Pi-hole (core) as the compose file wants it and as it runs (FAKE_PIHOLE_RUNS;
+# empty: no such container); its health as FAKE_PIHOLE_STATE
+newimg="pihole/pihole@sha256:$(printf 'a%.0s' $(seq 64))"
+oldimg="pihole/pihole@sha256:$(printf 'b%.0s' $(seq 64))"
+hold_fake='case "$*" in
+  *"compose/core.yml config --format json") printf "{\"services\":{\"pihole\":{\"container_name\":\"pihole\",\"image\":\"%s\"}}}" "$FAKE_PIHOLE_WANTS"; exit 0 ;;
+  *"compose/core.yml config") echo "    container_name: pihole"; exit 0 ;;
+  "inspect -f {{.Config.Image}} pihole") [ -n "${FAKE_PIHOLE_RUNS:-}" ] || exit 1; echo "$FAKE_PIHOLE_RUNS"; exit 0 ;;
+  "inspect -f {{.State.Status}}"*" pihole") echo "${FAKE_PIHOLE_STATE:-running healthy 0}"; exit 0 ;;
+esac'
+export FAKE_PIHOLE_WANTS=$newimg
+hold() { FAKE_DOCKER="$hold_fake
+$FAKE_DOCKER" FAKE_PIHOLE_RUNS="$1" inst "${@:2}"; }
+: >"$FAKE_DOCKER_LOG"
+check "a running container would get a new image: held" 0 "hold      for scripts/update.sh (new images): core" -- hold "$oldimg"
+check "  ... and the way on" 0 "scripts/update.sh --dry-run  then  scripts/update.sh" -- printf '%s' "$out"
+check "  not started" 1 "" -- grep -E "compose/core\.yml up -d" "$FAKE_DOCKER_LOG"
+check "  but pulled (update.sh is quicker then)" 0 "" -- grep -E "compose/core\.yml pull" "$FAKE_DOCKER_LOG"
+check "  the other stacks start as before" 0 "" -- grep -E "stacks/vaultwarden/compose\.yml up -d" "$FAKE_DOCKER_LOG"
+check "  the dry run says it" 0 "would     hold for scripts/update.sh (new images): core" -- hold "$oldimg" --dry-run
+: >"$FAKE_DOCKER_LOG"
+check "the same image: started" 0 "running and healthy: pihole" -- hold "$newimg"
+refute "  nothing held" "hold      for"
+check "  ... started" 0 "" -- grep -E "compose/core\.yml up -d" "$FAKE_DOCKER_LOG"
+: >"$FAKE_DOCKER_LOG"
+check "no such container yet (a new service): started" 0 "running and healthy: pihole" -- hold ""
+check "  ... started" 0 "" -- grep -E "compose/core\.yml up -d" "$FAKE_DOCKER_LOG"
+
 echo "Immich's regenerated folders after a restore"
 lib=$B/data/immich/library
 check "fresh: no folder of Immich's made up" 1 "" -- test -e "$lib/thumbs"
@@ -337,7 +366,16 @@ check "  no root schedule yet" 1 "" -- test -e "$B/root/etc/cron.d/decolab-root"
 check "  nothing started" 1 "" -- grep -E 'pull|up -d' "$FAKE_DOCKER_LOG"
 check "  no watchdog" 1 "" -- test -e "$FAKE_SYSTEMCTL_DIR/decolab-watchdog.timer"
 check "a fresh run on it is refused" 1 "set up with --restore" -- inst --fresh
-check "--restore-done starts it all" 0 "" -- inst --restore-done
+FAKE_PIHOLE_STATE="exited none 0" check "--restore-done, a stack does not get healthy: error" 1 "not healthy: pihole(exited none)" -- hold "" --restore-done
+check "  ... and says how on" 0 "then run ./install.sh --restore-done again" -- printf '%s' "$out"
+check "  not confirmed" 1 "" -- test -f "$B/state/restore-confirmed"
+check "  no schedule" 1 "" -- test -e "$B/root/etc/cron.d/decolab"
+check "  no watchdog" 1 "" -- test -e "$FAKE_SYSTEMCTL_DIR/decolab-watchdog.timer"
+check "  a plain run still starts nothing" 0 "nothing started: restore the data" -- inst
+: >"$FAKE_DOCKER_LOG"
+check "--restore-done starts it all, also a new image (the data is from a backup)" 0 "restore confirmed: the stacks run healthy" -- hold "$oldimg" --restore-done
+refute "  nothing held" "hold      for"
+check "  ... started" 0 "" -- grep -E "compose/core\.yml up -d" "$FAKE_DOCKER_LOG"
 check "  now the schedules" 0 "" -- test -f "$B/root/etc/cron.d/decolab-root" -a -f "$B/root/etc/cron.d/decolab"
 check "  and the stacks" 0 "" -- grep -q 'up -d' "$FAKE_DOCKER_LOG"
 check "  and the watchdog" 0 "" -- test -e "$FAKE_SYSTEMCTL_DIR/decolab-watchdog.timer"

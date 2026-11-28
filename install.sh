@@ -7,7 +7,8 @@
 #   ./install.sh --restore           rebuild from a backup (RESTORE.md): sets
 #                                    the host up, starts nothing
 #   ./install.sh --restore-done      the data is back and checked: start the
-#                                    stacks and the schedules
+#                                    stacks, and the schedules once they
+#                                    run healthy
 #   ./install.sh                     every later run (the mode is remembered)
 #
 # Run it as DECOLAB_USER from DECOLAB_DIR, after copying decolab.conf.example
@@ -31,7 +32,11 @@
 #   - start anything on a host that is waiting for its restore: the nightly
 #     backup and the USB mirror would overwrite the good copies with an empty
 #     system. Stacks, schedules and the watchdog come last, and only in fresh
-#     mode or after --restore-done.
+#     mode or after --restore-done (the schedules only with healthy stacks).
+#   - give a running container a new image. A new release may migrate a
+#     database (Immich, Vaultwarden, Kuma), and the way back from that is a
+#     backup. Such stacks are pulled and left to scripts/update.sh, which
+#     makes the backup first.
 #
 # Order: every check first (nothing changes if one fails), then secrets,
 # host files, directories, services, stacks, and last the schedules and the
@@ -780,8 +785,9 @@ if [ "$dry" = 0 ] && [ -d "$DECOLAB_LOG_DIR" ]; then
 fi
 if [ "$dry" = 0 ]; then
   if [ -n "$saved_mode" ] || printf '%s\n' "$mode" >"$mode_file"; then :; else item ERROR "cannot write $mode_file"; fi
-  [ "$restore_done" = 0 ] || [ -f "$confirmed" ] || date '+%F %T' >"$confirmed"
 fi
+# restore-confirmed is written only once the restored stacks run healthy
+# (below): before that, the nightly backup and the USB mirror stay off.
 
 # Uptime Kuma joins the networks of the enabled modules (lib/compose.sh).
 if is_yes MODULE_UPTIME_KUMA; then
@@ -835,10 +841,33 @@ if [ -n "$hw_list" ]; then item note "hardware:$hw_list"; else item note "no Pi 
 
 # --- stacks --------------------------------------------------------------------
 section "Stacks"
+# held_stacks - the stacks whose RUNNING containers would get another image:
+# those are update.sh's (a backup first: Immich, Vaultwarden and Kuma migrate
+# their databases on a new image). A stack whose containers all match, or
+# only lack some (a new module or service), starts here. After a restore
+# nothing is held: the data comes from a backup, and a held stack could never
+# be checked, so the restore would never be confirmed.
+held_stacks() {
+  local s
+  [ "$restore_done" = 0 ] || return 0
+  for s in $(decolab_stacks); do
+    compose_plan "$s" 2>/dev/null | awk '$4 != "-" { found = 1 } END { exit !found }' && echo "$s"
+  done
+  return 0
+}
+held="" start=""
+if [ "$late_ok" = 1 ]; then
+  held=$(held_stacks | tr '\n' ' ')
+  for s in $(decolab_stacks); do
+    case " $held " in *" $s "*) ;; *) start="$start $s" ;; esac
+  done
+  [ -z "$held" ] || todo "Update: new images for ${held}- left running as they are. Run  scripts/update.sh --dry-run  then  scripts/update.sh  (it makes a backup first)"
+fi
 if [ "$late_ok" = 0 ]; then
   item wait "nothing started: restore the data (RESTORE.md), then ./install.sh --restore-done"
 elif [ "$dry" = 1 ]; then
-  item would "pull, then start: $(decolab_stacks 2>/dev/null | tr '\n' ' ')"
+  item would "pull, then start:${start:- nothing}"
+  [ -z "$held" ] || item would "hold for scripts/update.sh (new images): $held"
 else
   stacks=$(decolab_stacks)
   # pull_stack STACK - up to 3 attempts: a registry may refuse for a moment
@@ -854,9 +883,13 @@ else
   }
   # Everything is pulled before anything starts: pulling needs DNS, and
   # Pi-hole's start interrupts it.
+  stacks_ok=1
   for s in $stacks; do
-    pull_stack "$s" || { item ERROR "pulling $s failed $((${INSTALL_PULL_ATTEMPTS:-3})) times: nothing started" && fails=$((fails + 1)) && stacks=""; }
+    pull_stack "$s" || { stacks_ok=0 && item ERROR "pulling $s failed $((${INSTALL_PULL_ATTEMPTS:-3})) times: nothing started" && fails=$((fails + 1)) && stacks=""; }
   done
+  # pulled all the same: update.sh is quicker then; started only the others
+  [ -z "$stacks" ] || stacks=$start
+  [ -z "$held" ] || item hold "for scripts/update.sh (new images): $held"
   names=""
   for s in $stacks; do
     names="$names $(decolab_compose "$s" config 2>/dev/null | awk '$1 == "container_name:" { print $2 }' | tr '\n' ' ')"
@@ -866,13 +899,14 @@ else
     maintenance_begin $names
     trap 'maintenance_end; rm -rf "$work"' EXIT
     for s in $stacks; do
-      COMPOSE_TIMEOUT_S=1800 decolab_compose "$s" up -d --pull never >/dev/null || { item ERROR "starting $s failed" && fails=$((fails + 1)); }
+      COMPOSE_TIMEOUT_S=1800 decolab_compose "$s" up -d --pull never >/dev/null || { stacks_ok=0 && item ERROR "starting $s failed" && fails=$((fails + 1)); }
     done
     # shellcheck disable=SC2086
     bad=$(compose_wait_healthy "${INSTALL_HEALTH_WAIT_S:-300}" "${INSTALL_SETTLE_S:-30}" "${INSTALL_STEP_S:-5}" $names)
     maintenance_end
     trap 'rm -rf "$work"' EXIT
     if [ -n "$bad" ]; then
+      stacks_ok=0
       item ERROR "not healthy:$bad (docker logs NAME)"
       fails=$((fails + 1))
     else
@@ -881,9 +915,23 @@ else
   fi
 fi
 
+# A restore is confirmed by stacks that run healthy, not by the flag alone: a
+# backup of a system that does not work would overwrite the good copies.
+restore_failed=0
+if [ "$restore_done" = 1 ] && [ ! -f "$confirmed" ] && [ "$late_ok" = 1 ] && [ "$dry" = 0 ]; then
+  if [ "${stacks_ok:-0}" = 1 ]; then
+    if date '+%F %T' >"$confirmed"; then item ok "restore confirmed: the stacks run healthy"; else item ERROR "cannot write $confirmed" && fails=$((fails + 1)) && restore_failed=1; fi
+  else
+    restore_failed=1
+  fi
+fi
+
 # --- last: schedules and the watchdog ------------------------------------------
 section "Schedules and watchdog"
-if [ "$late_ok" = 0 ]; then
+if [ "$restore_failed" = 1 ]; then
+  item wait "not yet: the restored stacks did not all start healthy. Fix that (docker logs NAME), then run ./install.sh --restore-done again"
+  todo "Restore: not confirmed, the nightly backup and the USB mirror stay off until ./install.sh --restore-done runs with healthy stacks"
+elif [ "$late_ok" = 0 ]; then
   item wait "not yet: the nightly backup and the USB mirror would overwrite the good copies with an empty system"
 else
   manifest late || fails=$((fails + $?))

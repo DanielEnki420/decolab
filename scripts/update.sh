@@ -90,14 +90,8 @@ fi
 # "STACK CONTAINER WANTED RUNNING" per service; RUNNING "-" if missing.
 plan=""
 for s in $stacks; do
-  json=$(decolab_compose "$s" config --format json 2>/dev/null) || die "$s: cannot read the compose file"
-  while read -r name image; do
-    [ -n "$name" ] || continue
-    running=$(docker inspect -f '{{.Config.Image}}' "$name" 2>/dev/null) || running=-
-    [ "$running" = "$image" ] || plan="$plan$s $name $image ${running:--}"$'\n'
-  done < <(printf '%s' "$json" | python3 -I -c 'import json, sys
-for k, v in json.load(sys.stdin).get("services", {}).items():
-    print(v.get("container_name", k), v.get("image", ""))')
+  out=$(compose_plan "$s") || die "$s: cannot read the compose file"
+  [ -z "$out" ] || plan="$plan$out"$'\n'
 done
 if [ -z "$plan" ]; then
   log "everything runs what the compose files say (${release:-$commit}): nothing to do"

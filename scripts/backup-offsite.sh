@@ -57,12 +57,33 @@ job_lock "${BACKUP_LOCK_WAIT_S:-1800}" || fail "another heavy job held the lock 
 latest=$(backup_latest)
 [ -n "$latest" ] || fail "no complete local backup in $BACKUP_DIR: nothing consistent to copy"
 paths=("$latest")
+# A folder that should be there and is not is no reason to skip the rest (the
+# local backup holds every secret), but the run must not end green, and it
+# must not prune: every snapshot without the photos would count as a day's or
+# a week's keeper, and after a few weeks the last snapshots with them would be
+# gone. Only library/ is optional: it exists once Immich's storage template is
+# switched on (as in backup-usb.sh). An EMPTY folder counts as missing when the
+# last snapshot had files in it (a disk that is not mounted leaves an empty
+# mount point); on a new system an empty share is normal.
+missing=""
+want() { # want DIR [optional]
+  if [ -L "$1" ]; then
+    missing="$missing $1 (a link, not a folder)"
+  elif [ ! -d "$1" ]; then
+    [ "${2:-}" = optional ] || missing="$missing $1"
+  elif [ -z "$(ls -A "$1" 2>/dev/null)" ] &&
+    "$restic" ls --tag "$tag" latest "$1" 2>/dev/null | grep -F -- "$1/" >/dev/null; then
+    missing="$missing $1 (EMPTY, the last snapshot has files in it)"
+  else
+    paths+=("$1")
+  fi
+}
 if is_yes MODULE_IMMICH; then
-  for part in upload library profile; do
-    [ -d "$DATA_DIR/immich/library/$part" ] && paths+=("$DATA_DIR/immich/library/$part")
-  done
+  want "$DATA_DIR/immich/library/upload"
+  want "$DATA_DIR/immich/library/library" optional
+  want "$DATA_DIR/immich/library/profile"
 fi
-[ -d "$DATA_DIR/nas" ] && paths+=("$DATA_DIR/nas")
+want "$DATA_DIR/nas"
 log "off-site backup of ${paths[*]}"
 
 rc=1 try=1
@@ -84,8 +105,12 @@ done
 # --group-by host,tags: without it restic groups by host,paths. Adding a folder
 # to the backup then starts a new group, and the old group never expires (a real
 # repository held 65 snapshots instead of 14, the oldest five months old).
-"$restic" forget --tag "$tag" --group-by host,tags --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune ||
-  fail "the backup ran, but forget/prune failed (rc=$?): the repository will fill up"
+if [ -z "$missing" ]; then
+  "$restic" forget --tag "$tag" --group-by host,tags --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune ||
+    fail "the backup ran, but forget/prune failed (rc=$?): the repository will fill up"
+else
+  log "forget/prune skipped: folders are missing"
+fi
 
 snap=$("$restic" snapshots --tag "$tag" --latest 1 --json 2>/dev/null)
 case $snap in
@@ -97,6 +122,9 @@ probe=$latest/config.tar.gz
 if ! "$restic" dump --tag "$tag" latest "$probe" | cmp -s - "$probe"; then
   fail "read-back failed: $probe did not come back from the new snapshot as it is"
 fi
+
+[ -z "$missing" ] ||
+  fail "snapshot of ${latest##*/} made, but WITHOUT these folders:$missing. Is the data disk mounted? Nothing pruned until they are back."
 
 msg="snapshot of ${latest##*/} and ${#paths[@]} folders, forget/prune ok, config.tar.gz read back"
 kuma_push OFFSITE up "$msg" || exit 1

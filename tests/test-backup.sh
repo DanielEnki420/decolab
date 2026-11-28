@@ -253,6 +253,7 @@ restic_says() {
     forget) exit "${FORGET_RC:-0}" ;;
     snapshots) one="[{\"time\":\"2026-11-04T04:10:00Z\"}]"; printf "%s" "${SNAPSHOTS-$one}" ;;
     dump) if [ -n "${DUMP_WRONG:-}" ]; then echo other; else cat "$5"; fi ;;
+    ls) printf "%s" "${LS_OUT-}" ;;
     check) printf "%s\n" "${CHECK_OUT-no errors were found}"; exit "${CHECK_RC:-0}" ;;
   esac'
 }
@@ -271,6 +272,39 @@ check "  never a live database directory" 1 "" -- grep -E "^backup .*($data/piho
 # --group-by host,tags: restic groups by host,paths by default, so a changed
 # folder list starts a new group and the old one never expires
 check "  retention, grouped by host and tag (not by folder list)" 0 "" -- grep -x -- "forget --tag decolab --group-by host,tags --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune" "$FAKE_RESTIC_LOG"
+# a missing source is no green run, and no prune: every snapshot without it
+# would count as a keeper, and the last ones with it would expire
+mv "$data/nas" "$data/nas.away"
+: >"$FAKE_RESTIC_LOG"
+check "the share is missing: down, named" 1 "WITHOUT these folders: $data/nas." -- off_run
+same "  Kuma got down" "$(kuma OFFSITE | cut -d' ' -f1)" "down"
+check "  ... and a message" 0 "WITHOUT these folders" -- telegrams
+check "  the rest is still copied" 0 "" -- grep -x -- "backup --tag decolab --exclude-caches $backups/$now_stamp $data/immich/library/upload $data/immich/library/profile" "$FAKE_RESTIC_LOG"
+check "  ... and read back" 0 "" -- grep -q "^dump " "$FAKE_RESTIC_LOG"
+check "  nothing pruned" 1 "" -- grep -q "^forget" "$FAKE_RESTIC_LOG"
+mv "$data/nas.away" "$data/nas"
+mv "$data/immich/library/upload" "$data/upload.away"
+check "the photo originals are missing: down" 1 "WITHOUT these folders: $data/immich/library/upload." -- off_run
+mv "$data/upload.away" "$data/immich/library/upload"
+mv "$data/nas" "$data/nas.away" && ln -s "$data/immich/library/profile" "$data/nas"
+check "the share swapped for a link: down" 1 "$data/nas (a link, not a folder)" -- off_run
+rm -f "$data/nas" && mv "$data/nas.away" "$data/nas"
+# an empty folder: missing if the last snapshot had files in it (a disk not
+# mounted), normal on a new system
+mv "$data/nas" "$data/nas.away" && mkdir "$data/nas"
+: >"$FAKE_RESTIC_LOG"
+check "the share is empty, the last snapshot had files: down" 1 "$data/nas (EMPTY, the last snapshot has files in it)" -- off_run LS_OUT="$data/nas
+$data/nas/doc.txt
+"
+check "  nothing pruned" 1 "" -- grep -q "^forget" "$FAKE_RESTIC_LOG"
+check "the share is empty, as it was before: up" 0 "OK: snapshot" -- off_run LS_OUT="$data/nas
+"
+rmdir "$data/nas" && mv "$data/nas.away" "$data/nas"
+: >"$FAKE_RESTIC_LOG"
+check "library/ is optional (Immich's storage template off): up" 0 "OK: snapshot" -- off_run
+same "  Kuma up again" "$(kuma OFFSITE | cut -d' ' -f1)" "up"
+check "  ... and pruned" 0 "" -- grep -q "^forget" "$FAKE_RESTIC_LOG"
+check "  a full folder needs no look into the repository" 1 "" -- grep -qF "ls --tag decolab latest $data/nas" "$FAKE_RESTIC_LOG"
 : >"$FAKE_RESTIC_LOG"
 check "two failed attempts, the third works: up" 0 "attempt 3 of 3" -- off_run BACKUP_FAILS=2
 : >"$FAKE_RESTIC_LOG"

@@ -23,6 +23,11 @@ If the Pi and the USB disk are both lost, you need the copy on your
 emergency sheet (INSTALL.md, step 6). You also need a way into the off-site
 server, for example an SSH key you keep somewhere else.
 
+If the photo originals or the Samba share are missing when the off-site copy
+runs (or empty while the last snapshot had files: a disk that is not
+mounted), it still copies the rest, reports red and prunes nothing until they
+are back, so the last complete snapshots do not expire.
+
 Not backed up, on purpose: Pi-hole's query history, Prometheus' metrics,
 Immich's thumbnails and transcoded videos (Immich makes them again).
 
@@ -134,8 +139,11 @@ dump did not load. Stop there and try the backup before.
 ./install.sh --restore-done
 ```
 
-This starts the stacks, the schedules and the watchdog, and remembers that
-the restore is done.
+This starts the stacks and waits until they run healthy. Only then does it
+start the schedules and the watchdog and remember that the restore is done.
+If a stack does not get healthy, the schedules stay off: a nightly backup of
+a system that does not work would overwrite the good copies. Fix it
+(`docker logs NAME`), then run `./install.sh --restore-done` again.
 
 ## 7. Check it, not just look at it
 

@@ -46,6 +46,10 @@ needs the token. What a host does not have is `{"available": false}` (or
 `tests/test-panel.sh` is the contract: any change to the panel must pass it
 unchanged.
 
+The panel loads its code once, at start. `install.sh` records what it was
+started with (`DECOLAB_STATE_DIR/panel-started.sha`) and restarts it when a
+release changed `panel/` or its unit.
+
 When a request fails, the page keeps the last values, names the time of the
 last good answer in a red line at the top and dims the cards, until the
 answers come again. The clock keeps running, so without that line an old

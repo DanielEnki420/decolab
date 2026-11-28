@@ -834,7 +834,34 @@ enable() {
   fi
 }
 enable decolab-boot-notify.service
+panel_was=$(systemctl is-enabled decolab-panel.service 2>/dev/null)
 enable decolab-panel.service --now
+# The panel loads its code and its unit once, at start: after a release that
+# changed either it would run the old code until the next reboot. So it is
+# restarted when they differ from what it was last started with (recorded in
+# panel-started.sha). A host without the record restarts it once.
+panel_mark=$DECOLAB_STATE_DIR/panel-started.sha
+panel_now=$({
+  (cd "$here" && find panel -type f ! -path '*/__pycache__/*' | LC_ALL=C sort | while read -r f; do
+    printf '%s %s\n' "$f" "$(sha <"$f")"
+  done)
+  read_any "$hostroot/etc/systemd/system/decolab-panel.service"
+} | sha)
+if [ "$panel_now" = "$(cat "$panel_mark" 2>/dev/null)" ]; then
+  :
+elif [ "$dry" = 1 ]; then
+  item would "restart decolab-panel.service if it runs (its code or unit changed)"
+elif [ "$panel_was" != enabled ] || [ "$(systemctl is-active decolab-panel.service 2>/dev/null)" != active ]; then
+  # just started by "enable --now" with this code, or not running at all
+  printf '%s\n' "$panel_now" >"$panel_mark" || item ERROR "cannot write $panel_mark"
+elif as_root systemctl restart decolab-panel.service; then
+  item restarted "decolab-panel.service (its code or unit changed)"
+  changed=$((changed + 1))
+  printf '%s\n' "$panel_now" >"$panel_mark" || item ERROR "cannot write $panel_mark"
+else
+  item ERROR "cannot restart decolab-panel.service: it runs the old code (sudo systemctl restart decolab-panel)"
+  fails=$((fails + 1))
+fi
 case " $hw_list " in *" HW_FAN "*) enable decolab-fan.service --now ;; esac
 case " $hw_list " in *" HW_OLED "*) enable decolab-oled.service --now ;; esac
 if [ -n "$hw_list" ]; then item note "hardware:$hw_list"; else item note "no Pi hardware found (HW_*=auto)"; fi

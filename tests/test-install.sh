@@ -72,6 +72,7 @@ export FAKE_SYSTEMCTL_DIR=$t_tmp/units
 export FAKE_SYSTEMCTL='mkdir -p "$FAKE_SYSTEMCTL_DIR"
 case $1 in
   is-active) [ "$2" = systemd-resolved ] && [ -n "${FAKE_RESOLVED:-}" ] && { echo active; exit 0; }
+    [ "$2" = decolab-panel.service ] && [ -n "${FAKE_PANEL_ACTIVE:-}" ] && { echo active; exit 0; }
     [ "$2" = ufw ] && [ -n "${FAKE_UFW:-}" ] && { echo active; exit 0; }; echo inactive; exit 3 ;;
   is-enabled) if [ -e "$FAKE_SYSTEMCTL_DIR/$2" ]; then echo enabled; else echo disabled; exit 1; fi ;;
   enable) touch "$FAKE_SYSTEMCTL_DIR/$2" ;;
@@ -381,6 +382,33 @@ check "  and the stacks" 0 "" -- grep -q 'up -d' "$FAKE_DOCKER_LOG"
 check "  and the watchdog" 0 "" -- test -e "$FAKE_SYSTEMCTL_DIR/decolab-watchdog.timer"
 check "  confirmed for later runs" 0 "" -- test -f "$B/state/restore-confirmed"
 check "  later runs need no flag" 0 "0 change(s)" -- inst
+
+echo "the panel runs the code of this checkout"
+# It loads its code once, at start: after a release it must be restarted.
+box pan "s#^DECOLAB_DIR=.*#DECOLAB_DIR=$co#"
+pinst() { "$co/install.sh" "$@" </dev/null; }
+slog=$FAKE_SYSTEMCTL_DIR/log
+mark=$B/state/panel-started.sha
+check "fresh: the panel is started" 0 "" -- pinst --fresh
+refute "  ... not restarted on top" "restarted"
+check "  the code it started with is recorded" 0 "" -- test -s "$mark"
+FAKE_PANEL_ACTIVE=1 check "the same code: no restart" 0 "0 change(s)" -- pinst
+check "  ... none" 1 "" -- grep -q "^restart decolab-panel" "$slog"
+echo "# a new release" >>"$co/panel/server.py"
+FAKE_PANEL_ACTIVE=1 check "new panel code: the dry run names the restart" 0 "would     restart decolab-panel.service" -- pinst --dry-run
+check "  ... and does not do it" 1 "" -- grep -q "^restart decolab-panel" "$slog"
+FAKE_PANEL_ACTIVE=1 check "new panel code: restarted" 0 "restarted decolab-panel.service (its code or unit changed)" -- pinst
+check "  ... by systemctl" 0 "" -- grep -qx "restart decolab-panel.service" "$slog"
+: >"$slog"
+FAKE_PANEL_ACTIVE=1 check "  the next run: no restart again" 0 "0 change(s)" -- pinst
+check "  ... none" 1 "" -- grep -q "^restart decolab-panel" "$slog"
+rm -f "$mark"
+FAKE_PANEL_ACTIVE=1 check "a host from before the record: restarted once" 0 "restarted decolab-panel.service" -- pinst
+echo "# one more" >>"$co/panel/server.py"
+: >"$slog"
+check "the panel does not run: no restart" 0 "" -- pinst
+check "  ... none" 1 "" -- grep -q "^restart decolab-panel" "$slog"
+FAKE_PANEL_ACTIVE=1 check "  ... but recorded: its next start loads the new code" 0 "0 change(s)" -- pinst
 
 echo "Uptime Kuma monitors"
 box mon 's#^USB_BACKUP_DIR=.*#USB_BACKUP_DIR=/media/usb#' 's#^RESTIC_REPOSITORY=.*#RESTIC_REPOSITORY=/srv/restic#'

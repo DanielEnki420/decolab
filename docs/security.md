@@ -47,11 +47,14 @@ what the Pi really applies with `bin/decolab-tailnet-ports TAILNET-IP`.
   `HttpOnly`.
 - It sends a strict Content-Security-Policy, and it has no route that
   changes anything.
-- Its cookie holds the panel token itself. Cookies belong to a host, not a
-  port: the browser also sends it to the other web interfaces on the same
-  host. Who controls one of them can read the panel (read-only). Rotate the
-  token by deleting `SECRETS_DIR/panel-token`, running install.sh and then
-  `sudo systemctl restart decolab-panel` (it reads the token at start).
+- Its cookie is not the panel token but a signed session with an expiry
+  (30 days, [docs/panel.md](panel.md)). Cookies belong to a host, not a port:
+  the browser also sends it to the other web interfaces on the same host. Who
+  controls one of them can copy the session and read the panel (read-only)
+  until it expires, but never learns the token. To end every session at once,
+  including a copied one: delete `SECRETS_DIR/panel-token`, run install.sh
+  and then `sudo systemctl restart decolab-panel` (it reads the token at
+  start). That also changes the token for scripts.
 - About 64 slow connections can block the panel for a while. It is a
   dashboard; nothing depends on it.
 

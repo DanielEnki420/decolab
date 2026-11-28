@@ -80,8 +80,21 @@ probe_cleanup() {
 
 probe_ok() { PROBE_CHECKS=$((PROBE_CHECKS + 1)); }
 
+# probe_result ok|failed MESSAGE - the outcome for the panel, which shows the
+# last restore check next to the age of the backup: a fresh backup says
+# nothing about whether it can be restored. One file per monitor
+# ($DECOLAB_STATE_DIR/probe-result-MONITOR.json), readable (the off-site
+# probe runs as root, the panel as the Decolab user), replaced in one step.
+probe_result() {
+  local f=$DECOLAB_STATE_DIR/probe-result-$PROBE_MONITOR.json
+  (umask 022 && python3 -I -c 'import json, sys, time
+json.dump({"result": sys.argv[2], "time": int(time.time()), "message": sys.argv[3][:300]}, open(sys.argv[1], "w"))' \
+    "$f.tmp" "$1" "$2" && mv -f "$f.tmp" "$f") 2>/dev/null || warn "cannot write $f"
+}
+
 probe_fail() {
   local msg="$1 (after $(($(date +%s) - PROBE_START)) s)"
+  probe_result failed "$msg"
   log "FAILED: $msg"
   notify "🔴 Restore probe $PROBE_SERVICE" "$msg"
   kuma_push "$PROBE_MONITOR" down "$msg"
@@ -91,6 +104,7 @@ probe_fail() {
 probe_pass() { # EXPECTED SUMMARY
   [ "$PROBE_CHECKS" = "$1" ] || probe_fail "only $PROBE_CHECKS of $1 checks ran"
   local msg="$2, $PROBE_CHECKS checks, $(($(date +%s) - PROBE_START)) s"
+  probe_result ok "$msg"
   kuma_push "$PROBE_MONITOR" up "$msg" || exit 1
   log "PASSED: $msg"
   exit 0

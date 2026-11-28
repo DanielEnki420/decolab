@@ -103,6 +103,17 @@ for i in 0 1 2 3 4 5 6; do
   day=$(python3 -I -c 'import sys,time; print(time.strftime("%Y-%m-%d", time.localtime(time.time() - 3*3600 - int(sys.argv[1])*86400)))' "$i")
   mkdir -p "$d/backups/${day}_03-00"
 done
+# The restore probes of the night, all passed (lib/probe.sh writes these).
+python3 -I - "$d/state" <<'PY'
+import json, os, sys, time
+t = time.time() - 4 * 3600
+for monitor, msg in (("PROBE_PIHOLE", "1201 domains, a listed domain blocked, 7 checks"),
+                     ("PROBE_VAULTWARDEN", "2 users, 214 vault entries, 10 checks"),
+                     ("PROBE_IMMICH", "8412 photos, 1 users, 23 albums, 20 files found in the USB copy, 7 checks"),
+                     ("PROBE_KUMA", "31 monitors, all push tokens of the scripts, 9 checks")):
+    with open(os.path.join(sys.argv[1], f"probe-result-{monitor}.json"), "w") as f:
+        json.dump({"result": "ok", "time": int(t), "message": msg}, f)
+PY
 
 # A small "kernel": CPU, network, temperatures and the fan move a little.
 python3 -I - "$d" <<'PY' &

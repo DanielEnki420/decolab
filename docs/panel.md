@@ -37,14 +37,19 @@ needs the token. What a host does not have is `{"available": false}` (or
 | `/api/v1/health` | `{"ok": true, "version": ...}`, no token |
 | `/api/v1/system` | host name, model, kernel, uptime, load, CPU (per core), memory, swap, disks, temperatures, fan, network |
 | `/api/v1/history` | the last 60 samples (every 5 s): `t`, `cpu`, `ram`, `cpu_temp`, `nvme_temp`, `rx`, `tx` |
-| `/api/v1/containers` | the containers of this installation and any extra ones, from Prometheus (cAdvisor) |
+| `/api/v1/containers` | the containers of this installation and any extra ones, from Prometheus (cAdvisor); no container data at all is "available": false, not "all stopped" |
 | `/api/v1/alerts` | Prometheus alerts: firing ones with name and summary, pending ones counted |
 | `/api/v1/services` | the web interfaces to link to, by the enabled modules |
-| `/api/v1/backup` | newest complete backup in `BACKUP_DIR`, its age, a run in progress |
+| `/api/v1/backup` | newest complete backup in `BACKUP_DIR`, its age, a run in progress, and `probes`: the last result of each restore probe (`ok`, `failed` or none yet), its age and summary, from `DECOLAB_STATE_DIR/probe-result-*.json` |
 | `/api/v1/speedtest` | the last 60 measurements, if `SPEEDTEST=yes` |
 
 `tests/test-panel.sh` is the contract: any change to the panel must pass it
 unchanged.
+
+When a request fails, the page keeps the last values, names the time of the
+last good answer in a red line at the top and dims the cards, until the
+answers come again. The clock keeps running, so without that line an old
+all-clear would look current.
 
 ## Why it cannot touch Docker
 

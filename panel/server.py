@@ -415,6 +415,13 @@ def api_containers(conf):
         return {"available": False, "reason": f"Prometheus not reachable ({type(e).__name__})",
                 "containers": [{"name": n, "image": None, "running": None, "since": None,
                                 "expected": True} for n in expected]}
+    # An empty answer is no proof that everything stopped: cAdvisor may report
+    # nothing (not scraped, no access to Docker). Then the state is unknown,
+    # and the user should look at the monitoring first, not at Docker.
+    if not data.get("result"):
+        return {"available": False, "reason": "Prometheus has no container data (is cAdvisor running?)",
+                "containers": [{"name": n, "image": None, "running": None, "since": None,
+                                "expected": True} for n in expected]}
     seen = {}
     for s in data.get("result", []):
         m = s.get("metric", {})
@@ -468,6 +475,40 @@ def api_services(conf):
     return {"services": out}
 
 
+# The restore probes of this installation (lib/probe.sh writes one result file
+# per Kuma monitor) and how old their last result may be: the off-site probe
+# runs weekly, the others nightly.
+def expected_probes(conf):
+    out = [("PROBE_PIHOLE", "Pi-hole", 26)]
+    if yes(conf, "MODULE_VAULTWARDEN"):
+        out.append(("PROBE_VAULTWARDEN", "Vaultwarden", 26))
+        if conf.get("RESTIC_REPOSITORY"):
+            out.append(("PROBE_VAULTWARDEN_OFFSITE", "Vaultwarden, off-site", 8 * 24 + 2))
+    if yes(conf, "MODULE_IMMICH"):
+        out.append(("PROBE_IMMICH", "Immich", 26))
+    if yes(conf, "MODULE_UPTIME_KUMA"):
+        out.append(("PROBE_KUMA", "Uptime Kuma", 26))
+    return out
+
+
+def probe_results(conf):
+    """The last result of every expected restore probe; "result" None: none yet."""
+    out = []
+    now = time.time()
+    for monitor, title, max_h in expected_probes(conf):
+        entry = {"name": title, "result": None, "age_h": None, "max_h": max_h, "message": None}
+        raw = read(os.path.join(STATE_DIR, f"probe-result-{monitor}.json"))
+        try:
+            r = json.loads(raw) if raw else None
+        except ValueError:
+            r = None
+        if isinstance(r, dict) and r.get("result") in ("ok", "failed") and isinstance(r.get("time"), int):
+            entry.update(result=r["result"], age_h=max(0, int((now - r["time"]) // 3600)),
+                         message=str(r.get("message", ""))[:300])
+        out.append(entry)
+    return out
+
+
 def api_backup(conf):
     d = conf.get("BACKUP_DIR")
     try:
@@ -475,7 +516,7 @@ def api_backup(conf):
     except OSError:
         names = None
     if names is None:
-        return {"available": False}
+        return {"available": False, "probes": probe_results(conf)}
     pat = re.compile(r"(20\d\d-\d\d-\d\d_\d\d-\d\d)(-incomplete)?")
     done: list[str] = []
     incomplete: list[str] = []
@@ -494,7 +535,8 @@ def api_backup(conf):
     newest_bad = max(incomplete) if incomplete else None
     return {"available": True, "latest": latest, "age_h": age_h, "running": running,
             "count": len(done),
-            "last_incomplete": newest_bad if newest_bad and (not latest or newest_bad > latest) else None}
+            "last_incomplete": newest_bad if newest_bad and (not latest or newest_bad > latest) else None,
+            "probes": probe_results(conf)}
 
 
 def api_speedtest(conf):

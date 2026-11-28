@@ -70,3 +70,5 @@ CODE_OF_CONDUCT.md	Daniel
 CODE_OF_CONDUCT.md	Enki
 GOVERNANCE.md	Daniel
 GOVERNANCE.md	Enki
+INSTALL.md	Daniel
+INSTALL.md	Enki

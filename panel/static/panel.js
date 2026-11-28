@@ -164,7 +164,9 @@ window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTi
 function tempWord(t) { return !num(t) ? '—' : t >= 75 ? 'hot' : t >= 60 ? 'warm' : 'normal'; }
 function renderSystem(s) {
   const t = s.temps || {}, cpu = s.cpu || {}, mem = s.memory || {}, net = s.network || {};
-  const root = (s.disks || [])[0] || {};
+  // The fuller disk, named: with a separate data disk (photos, share) the
+  // system disk "/" may look empty while the data disk fills up.
+  const root = [...(s.disks || [])].sort((a, b) => (b.pct || 0) - (a.pct || 0))[0] || {};
   set('hdr-name', s.hostname || 'Decolab');
   set('hdr-ip-txt', net.address);
   set('hdr-temp', 'CPU ' + (num(t.cpu) ? t.cpu + '°' : '—') + (num(t.nvme) ? ' · NVMe ' + t.nvme + '°' : ''));
@@ -178,7 +180,7 @@ function renderSystem(s) {
   animNum('s-ram', mem.pct, '%');
   set('s-ram-sub', `${gb(mem.used)} / ${gb(mem.total)} GB`);
   animNum('s-disk', root.pct, '%');
-  set('s-disk-sub', `${gb(root.used, 0)} / ${gb(root.total, 0)} GB`);
+  set('s-disk-sub', `${gb(root.used, 0)} / ${gb(root.total, 0)} GB` + (root.path ? ' · ' + root.path : ''));
   animNum('s-ctemp', t.cpu, '°');
   set('s-ctemp-sub', tempWord(t.cpu));
   animNum('s-ntemp', t.nvme, '°');
@@ -339,20 +341,35 @@ function renderBackup(d) {
     r.appendChild(el('div', 'info-key', k)); r.appendChild(el('div', 'info-val', v));
     tbl.appendChild(r);
   };
+  // Two questions, two answers: how old is the newest backup, and when did a
+  // restore probe last bring one back. A fresh backup says nothing about the
+  // second.
+  const probes = Array.isArray(d.probes) ? d.probes : [];
+  const pstate = p => p.result === 'failed' ? 'rot' : p.result !== 'ok' || p.age_h > p.max_h ? 'gelb' : 'gruen';
+  const failed = probes.filter(p => pstate(p) === 'rot'), unsure = probes.filter(p => pstate(p) === 'gelb');
+  const probeText = failed.length ? ` · restore check FAILED: ${failed.map(p => p.name).join(', ')}`
+    : unsure.length ? ` · restore check missing or old: ${unsure.map(p => p.name).join(', ')}` : '';
+  const probeRows = () => probes.forEach(p => row('Restore check: ' + p.name,
+    p.result === null ? 'never ran' : `${p.result === 'ok' ? 'passed' : 'FAILED'} ${p.age_h} h ago`
+      + (p.age_h > p.max_h ? ' (too old)' : '') + (p.message ? ' — ' + p.message : '')));
   if (!d.available) {
-    line.className = 'waechter-zeile gelb'; line.textContent = 'Backup: directory not readable';
+    line.className = 'waechter-zeile ' + (failed.length ? 'rot' : 'gelb');
+    line.textContent = 'Backup: directory not readable' + probeText;
     row('Status', 'BACKUP_DIR is not readable for the panel');
+    probeRows();
     return;
   }
   const old = !num(d.age_h) || d.age_h > 26;
-  line.className = 'waechter-zeile ' + (d.running ? 'gelb' : old || d.last_incomplete ? 'rot' : 'gruen');
-  line.textContent = d.running ? 'Backup: running now' : !d.latest ? 'Backup: none yet'
-    : `Backup: ${d.age_h} h old` + (d.last_incomplete ? ' · last run incomplete' : '');
+  const bad = old || d.last_incomplete || failed.length;
+  line.className = 'waechter-zeile ' + (d.running ? 'gelb' : bad ? 'rot' : unsure.length ? 'gelb' : 'gruen');
+  line.textContent = (d.running ? 'Backup: running now' : !d.latest ? 'Backup: none yet'
+    : `Backup: ${d.age_h} h old` + (d.last_incomplete ? ' · last run incomplete' : '')) + probeText;
   row('Newest complete', d.latest ? d.latest.replace('_', ' ').replace(/-(\d\d)$/, ':$1') : 'none yet');
   row('Age', num(d.age_h) ? d.age_h + ' hours' : '—');
   row('Kept', String(d.count));
   row('Running now', d.running ? 'yes' : 'no');
   if (d.last_incomplete) row('Incomplete', d.last_incomplete + ' (newer than the last complete one)');
+  probeRows();
 }
 function renderServices(d) {
   const box = $('launcher');
@@ -402,18 +419,37 @@ function renderSpeed(d) {
 }
 
 /* ── polling ──────────────────────────────────────────────────────────── */
-function quiet(p) { return p.catch(e => { if (e.message !== 'login') console.warn(e.message); }); }
+// A value is only as new as its last answer. When a request fails, the cards
+// keep what they showed, so the page says so: a banner with the time of the
+// last good answer, and the cards dimmed. On a wall display the running clock
+// would otherwise make an old all-clear look current.
+const loaded = Date.now(), lastOk = {}, failing = {};
+function hhmm(t) { return new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }); }
+function showStale() {
+  const names = Object.keys(failing), b = $('stale');
+  document.body.classList.toggle('stale', names.length > 0);
+  if (!names.length) { b.hidden = true; return; }
+  const since = Math.min(...names.map(n => lastOk[n] || loaded));
+  b.hidden = false;
+  b.textContent = (names.every(n => lastOk[n]) ? `No answer from the panel since ${hhmm(since)}: what you see is from then`
+    : `No answer from the panel since the page was opened (${hhmm(since)})`) + ` (${names.sort().join(', ')})`;
+}
+// fresh(NAME, RENDER) - fetch, render, and keep track of the answer
+function fresh(name, render) {
+  return api(name).then(v => { lastOk[name] = Date.now(); delete failing[name]; showStale(); render(v); },
+    e => { if (e.message === 'login') return; failing[name] = e.message; showStale(); console.warn(e.message); });
+}
 function fast() {
-  quiet(api('system').then(renderSystem));
-  quiet(api('history').then(h => { hist = h; drawAll(); }));
+  fresh('system', renderSystem);
+  fresh('history', h => { hist = h; drawAll(); });
 }
 function slow() {
-  quiet(api('containers').then(renderContainers));
-  quiet(api('alerts').then(renderAlerts));
-  quiet(api('backup').then(renderBackup));
-  quiet(api('speedtest').then(renderSpeed));
+  fresh('containers', renderContainers);
+  fresh('alerts', renderAlerts);
+  fresh('backup', renderBackup);
+  fresh('speedtest', renderSpeed);
 }
-quiet(api('services').then(renderServices));
+fresh('services', renderServices);
 fast(); slow();
 setInterval(fast, 5000);
 setInterval(slow, 30000);

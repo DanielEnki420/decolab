@@ -164,6 +164,11 @@ esac'
 check "a good backup becomes a vault: up" 0 "PASSED: " -- script restore-probe-vaultwarden.sh
 same "  Kuma got up" "$(kuma PROBE_VAULTWARDEN | cut -d' ' -f1)" "up"
 check "  ... 10 checks, the counts" 0 "1 users, 4 vault entries, 10 checks" -- kuma PROBE_VAULTWARDEN
+# the panel shows the last restore check: one result file per monitor
+res=$DECOLAB_STATE_DIR/probe-result-PROBE_VAULTWARDEN.json
+pres() { python3 -I -c 'import json, sys, time; d = json.load(open(sys.argv[1])); print(d["result"], abs(time.time() - d["time"]) < 60, sys.argv[2] in d["message"])' "$1" "$2"; }
+same "  the result for the panel: passed, now, with the summary" "$(pres "$res" "4 vault entries")" "ok True True"
+check "  ... readable for the panel (written by root for the off-site probe)" 0 "" -- sh -c "find '$res' -perm -044 | grep -q ."
 check "  the container got the production image and user" 0 "" -- grep -x "image-of-vaultwarden" "$RUN_ARGS.keep"
 check "  admin page off, sign-ups off, loopback port" 0 "" -- bash -c 'grep -x "ADMIN_TOKEN=" "$1" && grep -x "SIGNUPS_ALLOWED=false" "$1" && grep -x "127.0.0.1:8599:80" "$1"' _ "$RUN_ARGS.keep"
 check "  the container was removed" 0 "" -- test ! -s "$RUN_ARGS"
@@ -173,6 +178,7 @@ check "  production data untouched (no mark)" 0 "600000" -- python3 -I -c 'impor
 check "the service answers with another database: down" 1 "does NOT read the restored copy" -- env ANSWER=600000 "$t_root/scripts/restore-probe-vaultwarden.sh"
 same "  Kuma got down" "$(kuma PROBE_VAULTWARDEN | cut -d' ' -f1)" "down"
 check "  ... and a message" 0 "does NOT read the restored copy" -- telegrams
+same "  the result for the panel: failed, with the reason" "$(pres "$res" "does NOT read the restored copy")" "failed True True"
 check "errors in the start log: down" 1 "error lines" -- env LOGS="[ERROR] migration failed" "$t_root/scripts/restore-probe-vaultwarden.sh"
 check "the container stops: down" 1 "the probe container stopped" -- env STATE=exited FAKE_CURL_MORE='exit 7' "$t_root/scripts/restore-probe-vaultwarden.sh"
 
@@ -208,6 +214,7 @@ check "switched off: quiet" 0 "off-site backup is off" -- script restore-probe-v
 check "the off-site copy becomes a vault: up" 0 "PASSED: ${latest_dir##*/}: 1 users" -- env DECOLAB_CONF="$t_tmp/restic.conf" "$t_root/scripts/restore-probe-vaultwarden-offsite.sh"
 same "  its own Kuma monitor" "$(kuma PROBE_VAULTWARDEN_OFFSITE | cut -d' ' -f1)" "up"
 check "  the archive came from restic" 0 "" -- grep -x "dump --tag decolab latest $latest_dir/vaultwarden.tar.gz" "$FAKE_RESTIC_LOG"
+same "  its own result for the panel" "$(pres "$DECOLAB_STATE_DIR/probe-result-PROBE_VAULTWARDEN_OFFSITE.json" "1 users")" "ok True True"
 same "  nothing left behind" "$(find "$TMPDIR" -mindepth 1 | wc -l | tr -d ' ')" "0"
 check "restic gives a broken archive: down" 1 "cannot be read" -- env DECOLAB_CONF="$t_tmp/restic.conf" FAKE_RESTIC='case $1 in snapshots) printf "[{\"paths\":[\"%s\"]}]" "$SNAP_DIR" ;; dump) echo garbage ;; esac' "$t_root/scripts/restore-probe-vaultwarden-offsite.sh"
 check "no repository (restic rc 10): down, says so" 1 "the repository does not exist" -- env DECOLAB_CONF="$t_tmp/restic.conf" FAKE_RESTIC='exit 10' "$t_root/scripts/restore-probe-vaultwarden-offsite.sh"

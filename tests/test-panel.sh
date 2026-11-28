@@ -174,6 +174,14 @@ req c2 "${auth[@]}" "$base/api/v1/containers" >/dev/null
 same "  Prometheus down: available false" "$(jget "$t_tmp/c2.json" 'd["available"]')" False
 same "  ... the expected containers are still listed, state unknown" "$(jget "$t_tmp/c2.json" '{c["running"] for c in d["containers"]}')" "{None}"
 mv "$host/prom/query.off" "$host/prom/query.json"
+# Prometheus answers, but without any container (cAdvisor not scraped): that
+# is no "everything stopped"
+cp "$host/prom/query.json" "$host/prom/query.keep"
+printf '{"status":"success","data":{"resultType":"vector","result":[]}}' >"$host/prom/query.json"
+req c3 "${auth[@]}" "$base/api/v1/containers" >/dev/null
+same "  no container data at all: available false, not stopped" "$(jget "$t_tmp/c3.json" '(d["available"], {c["running"] for c in d["containers"]})')" "(False, {None})"
+same "  ... and says where to look" "$(jget "$t_tmp/c3.json" '"cAdvisor" in d["reason"]')" True
+mv "$host/prom/query.keep" "$host/prom/query.json"
 
 echo "alerts"
 req al "${auth[@]}" "$base/api/v1/alerts" >/dev/null
@@ -195,6 +203,21 @@ same "  newest complete backup by name" "$(jget "$t_tmp/b.json" '(d["latest"], d
 mkdir "$host/backups/.partial-2026-01-03_03-00" "$host/backups/2026-01-03_03-00-incomplete"
 req b2 "${auth[@]}" "$base/api/v1/backup" >/dev/null
 same "  a run in progress and a newer incomplete one" "$(jget "$t_tmp/b2.json" '(d["running"], d["last_incomplete"])')" "(True, '2026-01-03_03-00')"
+# the restore probes, apart from the age of the backup (lib/probe.sh writes them)
+now=$(date +%s)
+printf '{"result":"ok","time":%s,"message":"1201 domains"}' "$((now - 7200))" >"$host/state/probe-result-PROBE_PIHOLE.json"
+printf '{"result":"failed","time":%s,"message":"<b>no</b> vault"}' "$now" >"$host/state/probe-result-PROBE_VAULTWARDEN.json"
+printf 'garbage' >"$host/state/probe-result-PROBE_KUMA.json"
+printf '{"result":"ok","time":%s,"message":"x"}' "$now" >"$host/state/probe-result-PROBE_IMMICH.json"
+req b3 "${auth[@]}" "$base/api/v1/backup" >/dev/null
+same "  each expected probe: result and age" "$(jget "$t_tmp/b3.json" '[(p["name"], p["result"], p["age_h"]) for p in d["probes"]][:2]')" "[('Pi-hole', 'ok', 2), ('Vaultwarden', 'failed', 0)]"
+same "  the reason as text (the page sets it as text, never as markup)" "$(jget "$t_tmp/b3.json" 'd["probes"][1]["message"]')" "<b>no</b> vault"
+same "  an unreadable result is none" "$(jget "$t_tmp/b3.json" '[p["result"] for p in d["probes"] if p["name"] == "Uptime Kuma"]')" "[None]"
+same "  modules that are off have no probe (MODULE_IMMICH=no)" "$(jget "$t_tmp/b3.json" 'any(p["name"] == "Immich" for p in d["probes"])')" False
+mv "$host/backups" "$host/backups.off"
+req b4 "${auth[@]}" "$base/api/v1/backup" >/dev/null
+same "  no backup folder: the probes all the same" "$(jget "$t_tmp/b4.json" '(d["available"], len(d["probes"]) > 0)')" "(False, True)"
+mv "$host/backups.off" "$host/backups"
 
 echo "speed test"
 req st "${auth[@]}" "$base/api/v1/speedtest" >/dev/null
@@ -210,8 +233,11 @@ echo nvme >"$host/sys/class/hwmon/hwmon7/name"
 echo 41800 >"$host/sys/class/hwmon/hwmon7/temp1_input"
 port2=$(free_port)
 sed "s/^PANEL_PORT=.*/PANEL_PORT=$port2/; s/^SPEEDTEST=.*/SPEEDTEST=no/; s/^MODULE_IMMICH=.*/MODULE_IMMICH=yes/" "$host/decolab.conf" >"$t_tmp/second.conf"
+echo "RESTIC_REPOSITORY=sftp:backup@storage.example.com:/decolab" >>"$t_tmp/second.conf"
 start_panel "$t_tmp/second.conf" "$t_tmp/panel2.log" || exit 1
 base2=http://127.0.0.1:$port2
+req bk2 "${auth[@]}" "$base2/api/v1/backup" >/dev/null
+same "  Immich and off-site on: their probes too, the weekly one may be a week old" "$(jget "$t_tmp/bk2.json" '[(p["name"], p["max_h"]) for p in d["probes"] if p["name"] in ("Immich", "Vaultwarden, off-site")]')" "[('Vaultwarden, off-site', 194), ('Immich', 26)]"
 req f "${auth[@]}" "$base2/api/v1/system" >/dev/null
 same "  fan by hwmon name" "$(jget "$t_tmp/f.json" 'd["fan"]')" "{'available': True, 'rpm': 3150, 'pwm': 102}"
 same "  NVMe temperature" "$(jget "$t_tmp/f.json" 'd["temps"]["nvme"]')" 41.8
@@ -269,6 +295,10 @@ check "  ... never raw" 1 "" -- grep -q "$(printf '\033')" "$t_tmp/panel.log"
 
 echo "the page and the unit"
 check "  no innerHTML in the page script" 1 "" -- grep -n "\.innerHTML" "$t_root/panel/static/panel.js"
+# Every poll goes through fresh(): a request that fails must show as old data,
+# not leave the last all-clear standing without a word.
+check "  no API request past fresh() in the page script" 1 "" -- grep -nE "(^|[^a-zA-Z_.])api\\(['\"\`]" "$t_root/panel/static/panel.js"
+check "  the page has the line that says so" 0 "" -- grep -q 'id="stale"' "$t_root/panel/static/index.html"
 check "  no inline event handlers in the pages" 1 "" -- grep -nE '<[^>]+ on[a-z]+=' "$t_root/panel/static/index.html" "$t_root/panel/static/login.html"
 check "  no inline scripts" 1 "" -- grep -nE '<script>|<script [^s]' "$t_root/panel/static/index.html" "$t_root/panel/static/login.html"
 check "  nothing loaded from elsewhere" 1 "" -- grep -nE '(src|href)="(https?:)?//' "$t_root/panel/static/index.html" "$t_root/panel/static/login.html"

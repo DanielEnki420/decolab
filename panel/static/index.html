@@ -63,6 +63,7 @@
 </nav>
 
 <main id="main">
+<div id="stale" class="stale-banner" role="alert" hidden></div>
 
 <!-- ──────────── DASHBOARD ──────────── -->
 <section class="page active" id="p-dashboard">
@@ -233,7 +234,7 @@
     <div id="disks"></div>
   </div>
   <div class="card" style="margin-bottom:16px">
-    <div class="card-title"><svg class="i" aria-hidden="true"><use href="/static/icons/ui.svg#backup"/></svg> Backup <span>nightly, checked by Decolab's probes</span></div>
+    <div class="card-title"><svg class="i" aria-hidden="true"><use href="/static/icons/ui.svg#backup"/></svg> Backup <span>age of the newest copy, and when a restore probe last brought one back</span></div>
     <div class="info-tbl" id="backup-tbl"></div>
   </div>
 

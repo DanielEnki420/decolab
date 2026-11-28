@@ -782,3 +782,8 @@ input[type=range]::-webkit-slider-thumb {
 .leer-hinweis { font-size: 12.3px; color: var(--text-3); font-style: italic; }
 @media (min-width: 901px) { .dash-mitte.zwei { grid-template-columns: 1fr 1fr; } }
 [hidden] { display: none !important; }
+
+/* No answer from the panel: say so, and dim what is no longer current. */
+.stale-banner { margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--red); border-radius: 4px;
+  color: var(--red); font-size: 13.5px; background: rgba(205,95,88,.08); }
+body.stale .page .card, body.stale .page .stat { opacity: .5; }

@@ -5,10 +5,11 @@
 
 *Esse quam videri* (to be, rather than to seem).
 
-Decolab turns a Raspberry Pi 5 into a self-hosted home server that **proves** it
-works instead of just looking healthy. Backups are restored automatically and
-checked. Monitors check that each service does its job, not only that the
-container is up. Defaults are hardened. The dashboard has an Art Deco look.
+Decolab turns a Raspberry Pi 5 into a self-hosted home server that **checks**
+that it works instead of just looking healthy. Every night it restores
+selected service backups on trial and checks them ([what exactly](#what-is-read-back)).
+Monitors check that each service does its job, not only that the container is
+up. Defaults are hardened. The dashboard has an Art Deco look.
 
 > **Status: early (v0.3.0).** The project is extracted
 > from a private homelab that runs in daily use. Until version 1.0,
@@ -41,6 +42,30 @@ container is up. Defaults are hardened. The dashboard has an Art Deco look.
 
 The software above is pulled as container images from each publisher. Decolab
 does not ship it and is not affiliated with any of these projects (see [NOTICE](NOTICE)).
+
+## What is read back
+
+A backup counts only once something has been read back from it. This is what
+Decolab reads back, and what it does not:
+
+| What | From | How often | How |
+|---|---|---|---|
+| Pi-hole, Vaultwarden, Uptime Kuma | local backup | nightly | restored into a throwaway container, which has to answer from the restored data |
+| Immich database | local backup | nightly | dump loaded into a throwaway Postgres, photo count compared |
+| Immich photo files | USB copy (without USB: the live library) | nightly | 20 random paths of the restored database must exist and not be empty |
+| Vaultwarden | off-site (restic) | weekly | restored from the newest snapshot like the local probe |
+| `config.tar.gz` | off-site (restic) | nightly | read back after each off-site run, byte for byte |
+| off-site repository | off-site (restic) | weekly | `restic check` reads back 5 % of the data |
+
+**Not** restored on trial: the photo originals and the Samba share from the
+off-site copy. The off-site run checks that they were part of the snapshot
+(missing folders turn it red), and the weekly `restic check` reads a random
+part of them, but no probe brings a given photo back. Practise that once by
+hand ([RESTORE.md](RESTORE.md)).
+
+The panel shows the age of the newest backup and the last result of each
+restore probe separately: a fresh backup says nothing about whether it can be
+restored.
 
 ## Setup in short
 
@@ -93,8 +118,9 @@ again before it is written.*
 
 1. **Correctness over reachability.** A check counts only if it would fail
    when the service stops doing its job.
-2. **Backups are tested.** Every night a restore probe restores the newest
-   backup in isolation and checks that it gives a usable service.
+2. **Backups are tested.** Every night restore probes restore the newest
+   service backups in isolation and check that they give a usable service
+   (see [What is read back](#what-is-read-back)).
 3. **Allow lists, not deny lists.** Firewall rules, copied files and network
    access are listed positively.
 4. **Nothing hidden in the configuration.** One plain `KEY=VALUE` file

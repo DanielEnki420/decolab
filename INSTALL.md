@@ -3,7 +3,8 @@
 This takes about an hour, most of it waiting for images. Nothing here needs
 a graphical desktop: an SSH login is enough.
 
-> **Status:** not released yet. Test it on a spare Pi first.
+> **Status:** early: released, but until 1.0 much still changes. Test it on a
+> spare Pi first.
 > Decolab is provided as is, without support (see [SECURITY.md](SECURITY.md)
 > for security reports).
 
@@ -91,7 +92,7 @@ command for it.
 
 ```bash
 sudo mkdir -p /opt/decolab && sudo chown "$USER": /opt/decolab
-git clone https://github.com/OWNER/decolab.git /opt/decolab   # OWNER: see the repository page
+git clone https://github.com/DanielEnki420/decolab.git /opt/decolab
 cd /opt/decolab
 git tag                 # the releases
 git checkout v0.3.0     # or the newest of them

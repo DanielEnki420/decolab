@@ -5,11 +5,15 @@
 
 *Esse quam videri* (Sein statt Scheinen).
 
-Decolab macht aus einem Raspberry Pi 5 einen Heimserver, der **beweist**, dass er
-funktioniert, statt nur gesund auszusehen. Sicherungen werden automatisch
-wiederhergestellt und geprüft. Wächter prüfen, ob jeder Dienst seine Arbeit tut,
-nicht nur, ob der Container läuft. Die Voreinstellungen sind gehärtet, das
-Dashboard ist im Art-Deco-Stil.
+Decolab macht aus einem Raspberry Pi 5 einen Heimserver, der **prüft**, dass er
+funktioniert, statt nur gesund auszusehen. Jede Nacht stellt er ausgewählte
+Dienstsicherungen probeweise wieder her und prüft sie: Pi-hole, Vaultwarden,
+Uptime Kuma und die Immich-Datenbank aus der lokalen Sicherung, Vaultwarden
+wöchentlich auch aus der Off-Site-Kopie. Fotooriginale und die Samba-Freigabe
+werden kopiert und stichprobenartig gelesen, aber nicht probeweise aus der
+Off-Site-Kopie zurückgeholt ([Einzelheiten](README.md#what-is-read-back)).
+Wächter prüfen, ob jeder Dienst seine Arbeit tut, nicht nur, ob der Container
+läuft. Die Voreinstellungen sind gehärtet, das Dashboard ist im Art-Deco-Stil.
 
 > **Stand: frühe Fassung (v0.3.0).** Das Projekt wird aus
 > einem privaten Homelab herausgelöst, das täglich im Einsatz ist. Bis zur

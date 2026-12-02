@@ -26,15 +26,26 @@ fi
 data=$t_tmp/data backups=$t_tmp/data/backups repo=$t_tmp/repo
 export BACKUP_LOCK_WAIT_S=1 OFFSITE_PAUSE_S=0 OFFSITE_ATTEMPTS=1
 export RESTIC_PASSWORD_FILE=$t_tmp/secrets/restic-password
+export RESTIC_CACHE_DIR=$t_tmp/cache
 printf 'pw\n' >"$RESTIC_PASSWORD_FILE" && chmod 600 "$RESTIC_PASSWORD_FILE"
 sed "s#^RESTIC_REPOSITORY=.*#RESTIC_REPOSITORY=$repo#" "$DECOLAB_CONF" >"$t_tmp/restic.conf"
 
 # Every restic call the script makes is logged, then handed to the real one.
+# FAIL_HISTORY=1: the look into the history fails. RACE_MOVE=PATH: PATH is
+# moved away just before "restic backup" starts (after the script looked).
 mkdir -p "$t_tmp/bin"
 log=$t_tmp/restic-calls.log
-printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"%s"\nexec "%s" "$@"\n' "$log" "$real_restic" >"$t_tmp/bin/restic"
+cat >"$t_tmp/bin/restic" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$log"
+if [ -n "\${FAIL_HISTORY:-}" ]; then
+  case "\$*" in "snapshots --tag decolab --json"|ls*) echo "Fatal: unable to open repository" >&2; exit 1 ;; esac
+fi
+if [ -n "\${RACE_MOVE:-}" ] && [ "\$1" = backup ]; then mv "\$RACE_MOVE" "$t_tmp/raced"; fi
+exec "$real_restic" "\$@"
+EOF
 chmod 755 "$t_tmp/bin/restic"
-off_run() { env DECOLAB_CONF="$t_tmp/restic.conf" RESTIC_BIN="$t_tmp/bin/restic" "$t_root/scripts/backup-offsite.sh" </dev/null; }
+off_run() { env DECOLAB_CONF="$t_tmp/restic.conf" RESTIC_BIN="$t_tmp/bin/restic" "$@" "$t_root/scripts/backup-offsite.sh" </dev/null; } # [VAR=value...]
 rr() { RESTIC_REPOSITORY=$repo "$real_restic" "$@"; }
 
 # The data: a complete local backup, photos and the share with a known file.
@@ -112,10 +123,8 @@ echo "the history cannot be read"
 rm -f "$data/nas/doc.txt"
 : >"$log"
 # The repository answers the backup, but the look into its history fails.
-printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"%s"\ncase "$*" in "snapshots --tag decolab --json"|ls*) echo "Fatal: unable to open repository" >&2; exit 1 ;; esac\nexec "%s" "$@"\n' "$log" "$real_restic" >"$t_tmp/bin/restic"
-check "an empty share and no readable history: red" 1 "history" -- off_run
+check "an empty share and no readable history: red" 1 "history" -- off_run FAIL_HISTORY=1
 check "  nothing pruned" 1 "" -- grep -q "^forget" "$log"
-printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"%s"\nexec "%s" "$@"\n' "$log" "$real_restic" >"$t_tmp/bin/restic"
 check "  the documented restore still finds the complete copy" 0 "" -- restore "$t_tmp/restore"
 same "  ... with the known file" "$(restored)" "$known"
 printf '%s\n' "$known" >"$data/nas/doc.txt"
@@ -153,5 +162,64 @@ check "  that command runs" 0 "" -- env RESTIC_REPOSITORY="$repo" "$real_restic"
 same "  only the old snapshots are gone" "$(tags)" "decolab,decolab-complete"
 check "  the documented restore still works" 0 "" -- restore "$t_tmp/restore"
 same "  ... and brings the known file" "$(restored)" "$known"
+
+echo "review: the share empties between the look and the backup"
+rm -rf "$repo" && rr init -q
+mkdir -p "$data/nas" && printf '%s\n' "$known" >"$data/nas/doc.txt"
+check "a first complete night" 0 "OK: snapshot of $stamp" -- off_run
+: >"$log"
+check "the file leaves while restic starts: red" 1 "$data/nas (EMPTY" -- off_run RACE_MOVE="$data/nas/doc.txt"
+check "  nothing pruned" 1 "" -- grep -q "^forget" "$log"
+same "  the new snapshot is not complete" "$(tags)" "decolab,decolab-complete decolab,decolab-partial"
+check "  the documented restore works" 0 "" -- restore "$t_tmp/restore"
+same "  ... and brings the known file" "$(restored)" "$known"
+mv "$t_tmp/raced" "$data/nas/doc.txt"
+
+echo "review: a library/ that had files disappears"
+mkdir -p "$data/immich/library/library" && echo old >"$data/immich/library/library/1.jpg"
+check "library/ with a file: green" 0 "OK: snapshot of $stamp" -- off_run
+rm -rf "$data/immich/library/library"
+: >"$log"
+check "library/ gone: red" 1 "$data/immich/library/library" -- off_run
+check "  nothing pruned" 1 "" -- grep -q "^forget" "$log"
+check "  the documented restore works" 0 "" -- restore "$t_tmp/restore"
+same "  ... and brings the library file" "$(cat "$t_tmp/restore$data/immich/library/library/1.jpg" 2>/dev/null)" old
+
+echo "review: a history that restic reads only in part (rc 0, an error on stderr)"
+mkdir -p "$data/immich/library/library" && echo old >"$data/immich/library/library/1.jpg"
+rm -f "$data/nas/doc.txt"
+# one snapshot's metadata broken: restic lists the others and complains (the
+# cache would hide it: restic keeps its own copy of the snapshot files)
+victim=$(find "$repo/snapshots" -type f | sort | head -1)
+chmod u+w "$victim" && printf 'garbage' >"$victim"
+rm -rf "$RESTIC_CACHE_DIR"
+: >"$log"
+# restic 0.14-0.16 list the other snapshots, complain and end with 0; 0.19
+# also refuses the backup itself. Either way: red, nothing pruned.
+check "an empty share, the history read only in part: red" 1 "" -- off_run
+# shellcheck disable=SC2016 # $1 is the inner shell's
+check "  says why" 0 "" -- bash -c 'case $1 in *"history cannot be read in full"*|*"restic backup failed"*) exit 0 ;; esac; exit 1' _ "$out"
+check "  nothing pruned" 1 "" -- grep -q "^forget" "$log"
+printf '%s\n' "$known" >"$data/nas/doc.txt"
+
+echo "review: v0.3.1's snapshots are never pruned automatically"
+rm -rf "$repo" && rr init -q
+mkdir -p "$data/immich/library/library" && echo old >"$data/immich/library/library/1.jpg"
+v031 >/dev/null && v031 >/dev/null && v031 >/dev/null && v031 >/dev/null
+same "four old snapshots of one day" "$(tags)" "decolab decolab decolab decolab"
+check "a complete night" 0 "OK: snapshot of $stamp" -- off_run
+same "  all four old ones are still there" "$(tags)" "decolab decolab decolab decolab decolab,decolab-complete"
+
+echo "review: another host in the same repository"
+rm -rf "$repo" && rr init -q
+# shellcheck disable=SC2329 # called through check
+other() { rr backup -q --host other-host --tag decolab --tag "$1" "$data/nas" >/dev/null; }
+check "the other host: a partial snapshot first" 0 "" -- other decolab-partial
+check "a complete night here" 0 "OK: snapshot of $stamp" -- off_run
+same "  the other host's older partial snapshot is untouched" "$(rr snapshots --host other-host --json | python3 -I -c 'import json, sys; print(len(json.load(sys.stdin)))')" 1
+rm -f "$data/nas/doc.txt"
+check "the other host: a newer complete snapshot, its share empty" 0 "" -- other decolab-complete
+check "the share empties here: red all the same" 1 "$data/nas (EMPTY" -- off_run
+printf '%s\n' "$known" >"$data/nas/doc.txt"
 
 t_finish

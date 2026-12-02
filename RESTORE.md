@@ -27,10 +27,14 @@ If the photo originals or the Samba share are missing when the off-site copy
 runs (or empty while the last complete snapshot had files: a disk that is not
 mounted), it still copies the rest, tagged `decolab-partial`, reports red and
 prunes nothing until they are back, so the last complete snapshots do not
-expire. The same happens when the snapshot history cannot be read to tell an
-empty share from a lost one. A folder you emptied on purpose stays red, too:
-put one file in it (`touch /mnt/data/nas/.decolab-keep`). Partial snapshots
-older than the oldest complete one are dropped after a complete run.
+expire. "Empty" is judged on the snapshot restic really made, so a disk that
+drops out while the backup starts is caught too. The same happens when the
+snapshot history cannot be read in full to tell an empty share from a lost
+one, and when Immich's `library/` disappears after it held files. A folder
+you emptied on purpose stays red, too: put one file in it
+(`touch /mnt/data/nas/.decolab-keep`). After a complete run, this host's
+partial snapshots older than its oldest complete one are dropped; automatic
+pruning touches only snapshots with one of the three status tags.
 
 Snapshots made by v0.3.1 or before carry only the tag `decolab` and are never
 dropped automatically (some may be partial copies). Once complete snapshots

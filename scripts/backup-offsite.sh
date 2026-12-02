@@ -9,18 +9,19 @@
 #     live Postgres directory is no backup at all.
 #   - Immich's originals (upload/, library/, profile/)
 #   - the Samba share DATA_DIR/nas
-# Keeps 7 daily, 4 weekly, 6 monthly snapshots (tag "decolab").
+# Keeps 7 daily, 4 weekly, 6 monthly snapshots per status tag (below).
 #
 # Every snapshot carries "decolab" and one more tag that says what it is:
-#   decolab-complete     every folder was there, and the snapshot was read
+#   decolab-complete     every folder was there AND has its files in the
+#                        snapshot restic made, and the snapshot was read
 #                        back. The standard restore (RESTORE.md) takes only
 #                        these: "restore latest --tag decolab-complete".
-#   decolab-partial      a folder was missing or suddenly empty: the rest is
+#   decolab-partial      a folder was missing, gone or suddenly empty: the rest is
 #                        saved anyway, but such a snapshot must never be the
 #                        one a restore picks by default
-#   decolab-unconfirmed  complete, but not (yet) read back
+#   decolab-unconfirmed  made, but not (yet) checked and read back
 # Snapshots from v0.3.1 and before carry only "decolab": complete or partial,
-# nobody knows, so they are never taken as complete.
+# nobody knows, so they are never taken as complete, and never pruned here.
 #
 # Proven, not assumed, after every run:
 #   - restic ended with 0, else up to 3 attempts (not when the repository
@@ -30,6 +31,9 @@
 #   - a fresh snapshot exists
 #   - config.tar.gz comes back from the new snapshot bit for bit: the folder
 #     is really in it and can be read
+#   - every data folder has files IN THE NEW SNAPSHOT, unless this host's
+#     last complete snapshot had none there either (read in full: a history
+#     restic reads only in part counts as unreadable)
 #   - only then: tagged complete, and forget/prune worked (or the repository
 #     fills up)
 #
@@ -70,61 +74,34 @@ job_lock "${BACKUP_LOCK_WAIT_S:-1800}" || fail "another heavy job held the lock 
 latest=$(backup_latest)
 [ -n "$latest" ] || fail "no complete local backup in $BACKUP_DIR: nothing consistent to copy"
 paths=("$latest")
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/decolab-offsite.XXXXXX") || fail "cannot create a temporary folder"
+trap 'rm -rf "$tmp"' EXIT
+
 # A folder that should be there and is not is no reason to skip the rest (the
 # local backup holds every secret), but the run must not end green, and it
 # must not prune: every snapshot without the photos would count as a day's or
 # a week's keeper, and after a few weeks the last snapshots with them would be
 # gone. Only library/ is optional: it exists once Immich's storage template is
-# switched on (as in backup-usb.sh). An EMPTY folder counts as missing when the
-# last complete snapshot had files in it (a disk that is not mounted leaves an
-# empty mount point), or when the history cannot be read; on a new system an
-# empty share is normal. Compared with the last COMPLETE snapshot, not the
-# newest: after one night with the disk missing, the newest has the folder
-# empty too, and the second night would look normal and prune.
-missing=""
-# history_load - sets $history to the snapshots an empty folder is compared
-# with, newest first: the newest confirmed complete one. While there is none
-# (a new repository, or one from v0.3.1 whose snapshots carry only "decolab"
-# and may be partial), every snapshot tagged $tag: if any of them had files in
-# the folder, it is not a new, empty system. Returns 1 if the history cannot be
-# read. Called directly, not in $(...): the result is kept for the next folder.
-history="" history_read=""
-history_load() {
-  [ -z "$history_read" ] || return 0
-  local json
-  json=$("$restic" snapshots --tag "$tag" --json 2>/dev/null) || return 1
-  history=$(printf '%s' "$json" | python3 -I -c 'import json, sys
-snaps = json.load(sys.stdin) or []  # oldest first, as restic lists them
-done = [s for s in snaps if sys.argv[1] in (s.get("tags") or [])]
-for s in reversed(done[-1:] or snaps):
-    print(s["id"])' "$complete_tag" 2>/dev/null) || return 1
-  history_read=1
-}
-# had_files DIR - 0: the history has files in DIR, 1: it has none, 2: the
-# history cannot be read (then nobody can say the empty folder is normal)
-had_files() {
-  local id out
-  history_load || return 2
-  for id in $history; do
-    out=$("$restic" ls "$id" "$1" 2>/dev/null) || return 2
-    case $out in *"$1/"*) return 0 ;; esac
-  done
-  return 1
-}
+# switched on (as in backup-usb.sh).
+#
+# Whether a folder came out EMPTY is judged on the snapshot restic really made,
+# not on the folder before: a disk can drop out between the look and the
+# backup. Empty (or an optional folder gone) counts as missing when this
+# host's last complete snapshot had files in it (a disk that is not mounted
+# leaves an empty mount point), or when the history cannot be read in full; on
+# a new system an empty share is normal. Compared with the last COMPLETE
+# snapshot, not the newest: after one night with the disk missing, the newest
+# has the folder empty too, and the second night would look normal and prune.
+missing="" gone=()
 want() { # want DIR [optional]
   if [ -L "$1" ]; then
     missing="$missing $1 (a link, not a folder)"
-  elif [ ! -d "$1" ]; then
-    [ "${2:-}" = optional ] || missing="$missing $1"
-  elif [ -n "$(ls -A "$1" 2>/dev/null)" ]; then
+  elif [ -d "$1" ]; then
     paths+=("$1")
+  elif [ "${2:-}" = optional ]; then
+    gone+=("$1")
   else
-    had_files "$1"
-    case $? in
-      0) missing="$missing $1 (EMPTY, the off-site copy has files in it)" ;;
-      2) missing="$missing $1 (EMPTY, and the snapshot history cannot be read)" ;;
-      *) paths+=("$1") ;;
-    esac
+    missing="$missing $1"
   fi
 }
 if is_yes MODULE_IMMICH; then
@@ -133,8 +110,8 @@ if is_yes MODULE_IMMICH; then
   want "$DATA_DIR/immich/library/profile"
 fi
 want "$DATA_DIR/nas"
-# A run with a missing folder is saved as partial from the start; a complete
-# one becomes complete only after it was read back (below).
+# A run with a missing folder is saved as partial from the start. Any other
+# becomes complete only after its content was checked and read back (below).
 if [ -z "$missing" ]; then kind=$tag-unconfirmed; else kind=$tag-partial; fi
 log "off-site backup of ${paths[*]} ($kind)"
 
@@ -154,12 +131,23 @@ while [ "$try" -le "$attempts" ]; do
 done
 [ "$rc" -eq 0 ] || fail "restic backup failed $attempts times (rc=$rc)"
 
+# snapshots_json ARGS - the snapshot list as JSON. Fails when restic fails OR
+# complains: with one snapshot's metadata broken, restic 0.14-0.16 list the
+# others, print an error and end with 0. A list with a hole is no history to
+# judge a folder by, or to prune by.
+snapshots_json() {
+  "$restic" snapshots "$@" --json >"$tmp/snaps" 2>"$tmp/snaps.err" || return 1
+  [ ! -s "$tmp/snaps.err" ] || return 1
+  cat "$tmp/snaps"
+}
+
 # This run's snapshot: the newest with its tag (the job lock keeps others out).
-snap=$("$restic" snapshots --tag "$kind" --json 2>/dev/null) ||
+new=$(snapshots_json --tag "$kind" | python3 -I -c 'import json, sys
+s = json.load(sys.stdin) or []
+if s:
+    print(s[-1]["id"], s[-1].get("hostname", ""))' 2>/dev/null) ||
   fail "restic reported success, but the snapshot list cannot be read"
-id=$(printf '%s' "$snap" | python3 -I -c 'import json, sys
-s = json.load(sys.stdin)
-print(s[-1]["id"] if s else "")' 2>/dev/null)
+read -r id host <<<"$new"
 [ -n "$id" ] || fail "restic reported success, but no snapshot can be found"
 
 probe=$latest/config.tar.gz
@@ -167,17 +155,82 @@ if ! "$restic" dump "$id" "$probe" | cmp -s - "$probe"; then
   fail "read-back failed: $probe did not come back from the new snapshot as it is"
 fi
 
+# history_load - sets $history to the snapshots of THIS host an empty folder
+# is compared with, newest first: the newest confirmed complete one. While
+# there is none (a new repository, or one from v0.3.1 whose snapshots carry
+# only "decolab" and may be partial), every snapshot of this host: if any of
+# them had files in the folder, it is not a new, empty system. Another host's
+# snapshots say nothing about this host's disks. Returns 1 if the history
+# cannot be read in full. Called directly, not in $(...): the result is kept.
+history="" history_read=""
+history_load() {
+  [ -z "$history_read" ] || return 0
+  history=$(snapshots_json --tag "$tag" | python3 -I -c 'import json, sys
+host, new, done_tag = sys.argv[1:4]
+snaps = [s for s in json.load(sys.stdin) or [] if s.get("hostname") == host and s["id"] != new]
+done = [s for s in snaps if done_tag in (s.get("tags") or [])]
+for s in reversed(done[-1:] or snaps):  # restic lists the oldest first
+    print(s["id"])' "$host" "$id" "$complete_tag" 2>/dev/null) || return 1
+  history_read=1
+}
+# has_files SNAPSHOT DIR - 0: files in DIR, 1: none, 2: cannot be listed
+has_files() {
+  "$restic" ls "$1" "$2" >"$tmp/ls" 2>/dev/null || return 2
+  grep -qF -- "$2/" "$tmp/ls"
+}
+# had_files DIR - 0: the history has files in DIR, 1: it has none, 2: the
+# history cannot be read (then nobody can say the empty folder is normal)
+had_files() {
+  local h
+  history_load || return 2
+  for h in $history; do
+    has_files "$h" "$1"
+    case $? in 0) return 0 ;; 2) return 2 ;; esac
+  done
+  return 1
+}
+for d in "${paths[@]:1}"; do
+  has_files "$id" "$d"
+  case $? in
+    0) continue ;;
+    2)
+      missing="$missing $d (cannot be listed in the new snapshot)"
+      continue
+      ;;
+  esac
+  had_files "$d"
+  case $? in
+    0) missing="$missing $d (EMPTY, the off-site copy has files in it)" ;;
+    2) missing="$missing $d (EMPTY, and the snapshot history cannot be read in full)" ;;
+  esac
+done
+for d in ${gone[@]+"${gone[@]}"}; do
+  had_files "$d"
+  case $? in
+    0) missing="$missing $d (GONE, the off-site copy has files in it)" ;;
+    2) missing="$missing $d (not there, and the snapshot history cannot be read in full)" ;;
+  esac
+done
+
 if [ -n "$missing" ]; then
+  if [ "$kind" != "$tag-partial" ]; then
+    "$restic" tag --add "$tag-partial" --remove "$kind" "$id" >/dev/null ||
+      log "WARNING: cannot retag $id as $tag-partial; it stays $kind (not complete either)"
+    kind=$tag-partial
+  fi
   hint=""
   case $missing in *EMPTY*) hint=" A folder that is empty on purpose: put one file in it (touch DIR/.decolab-keep)." ;; esac
   fail "snapshot of ${latest##*/} made, but WITHOUT these folders:$missing. Is the data disk mounted? It is tagged $kind, a restore does not take it; nothing pruned until they are back.$hint"
 fi
 
 "$restic" tag --add "$complete_tag" --remove "$kind" "$id" ||
-  fail "the snapshot was read back, but cannot be tagged $complete_tag (rc=$?): a restore would not find it"
+  fail "the snapshot was checked and read back, but cannot be tagged $complete_tag (rc=$?): a restore would not find it"
 
 # Pruned only after a confirmed complete snapshot, so the last complete ones
-# never expire while folders are missing.
+# never expire while folders are missing. Only snapshots with one of the three
+# status tags: v0.3.1's (only "decolab") are never pruned automatically; some
+# may be the last copy with files a partial night lost. RESTORE.md says how to
+# drop them by hand.
 # --group-by host,tags: without it restic groups by host,paths. Adding a folder
 # to the backup then starts a new group, and the old group never expires (a real
 # repository held 65 snapshots instead of 14, the oldest five months old). The
@@ -186,31 +239,32 @@ fi
 #
 # A group of partial or unconfirmed snapshots gets nothing new for weeks, and
 # --keep-daily counts the days that HAVE snapshots: such a group would keep
-# up to 17 of them for ever, photos deleted long ago included. So those older
-# than the oldest complete snapshot are dropped here; the complete ones cover
-# that time. The snapshots of v0.3.1 (only "decolab") are left alone: they are
-# the only history from before; RESTORE.md says how to drop them by hand.
-old=$("$restic" snapshots --tag "$tag" --json 2>/dev/null | python3 -I -c 'import datetime, json, re, sys
+# up to 17 of them for ever, photos deleted long ago included. So this host's
+# partial and unconfirmed snapshots older than its oldest complete one are
+# dropped here; the complete ones cover that time.
+old=$(snapshots_json --tag "$tag" | python3 -I -c 'import datetime, json, re, sys
+host, done_tag, other = sys.argv[1], sys.argv[2], sys.argv[3:]
 def when(s):
-    s = re.sub(r"(\.\d{6})\d+", r"\1", s["time"]).replace("Z", "+00:00")
-    return datetime.datetime.fromisoformat(s)
-snaps = json.load(sys.stdin) or []
+    t = re.sub(r"(\.\d{6})\d+", r"\1", s["time"]).replace("Z", "+00:00")
+    return datetime.datetime.fromisoformat(t)
+snaps = [s for s in json.load(sys.stdin) or [] if s.get("hostname") == host]
 tags = lambda s: s.get("tags") or []
-done = [when(s) for s in snaps if sys.argv[1] in tags(s)]
+done = [when(s) for s in snaps if done_tag in tags(s)]
 if not done:
     sys.exit(1)
 for s in snaps:
-    if (sys.argv[2] in tags(s) or sys.argv[3] in tags(s)) and when(s) < min(done):
-        print(s["id"])' "$complete_tag" "$tag-partial" "$tag-unconfirmed") ||
-  fail "the snapshot list cannot be read before forget: nothing pruned"
+    if any(t in tags(s) for t in other) and when(s) < min(done):
+        print(s["id"])' "$host" "$complete_tag" "$tag-partial" "$tag-unconfirmed") ||
+  fail "the snapshot list cannot be read in full before forget (restic check): nothing pruned"
 if [ -n "$old" ]; then
   # shellcheck disable=SC2086 # snapshot ids have no spaces
   "$restic" forget $old ||
     fail "cannot drop the partial snapshots older than the oldest complete one (rc=$?)"
 fi
-"$restic" forget --tag "$tag" --group-by host,tags --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune ||
+"$restic" forget --tag "$complete_tag" --tag "$tag-partial" --tag "$tag-unconfirmed" --group-by host,tags \
+  --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune ||
   fail "the backup ran, but forget/prune failed (rc=$?): the repository will fill up"
 
-msg="snapshot of ${latest##*/} and ${#paths[@]} folders, read back, tagged $complete_tag, forget/prune ok"
+msg="snapshot of ${latest##*/} and ${#paths[@]} folders, checked, read back, tagged $complete_tag, forget/prune ok"
 kuma_push OFFSITE up "$msg" || exit 1
 log "OK: $msg"

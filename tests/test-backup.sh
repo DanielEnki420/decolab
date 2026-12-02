@@ -248,16 +248,25 @@ off_run() { env DECOLAB_CONF="$t_tmp/restic.conf" "$@" "$t_root/scripts/backup-o
 # restic: backup fails BACKUP_FAILS times, the rest as told
 # restic, as the fake sees it: the history (SNAPSHOTS, "snapshots --tag
 # decolab") holds one complete snapshot 5a1b of host pi; this run's snapshot
-# is 9new (NEW, "snapshots --tag decolab-unconfirmed/-partial"). "ls 9new DIR"
-# lists the real DIR, as restic would have read it; "ls OTHER DIR" says LS_OUT.
-# SNAPSHOTS_ERR: the history comes with a complaint on stderr and rc 0.
+# is 9new: "backup --json" reports it (NEW_ID), "snapshots 9new" shows it on
+# host NEW_HOST (pi), "snapshots --tag decolab-unconfirmed/-partial" lists NEW.
+# "ls 9new DIR" lists the real DIR, as restic would have read it; "ls OTHER
+# DIR" says LS_OUT. SNAPSHOTS_ERR: the history comes with a complaint on stderr
+# and rc 0. BACKUP_MOVE=PATH: PATH leaves while restic starts (to PATH.raced).
 restic_says() {
   export FAKE_RESTIC='case $1 in
     backup) [ -z "${BACKUP_RC:-}" ] || exit "$BACKUP_RC"
-      n=$(grep -c "^backup" "$FAKE_RESTIC_LOG"); [ "$n" -gt "${BACKUP_FAILS:-0}" ] || exit 1 ;;
+      n=$(grep -c "^backup" "$FAKE_RESTIC_LOG"); [ "$n" -gt "${BACKUP_FAILS:-0}" ] || exit 1
+      [ -z "${BACKUP_MOVE:-}" ] || mv "$BACKUP_MOVE" "$BACKUP_MOVE.raced"
+      echo "{\"message_type\":\"status\",\"percent_done\":1}"
+      echo "{\"message_type\":\"summary\",\"files_new\":2,\"snapshot_id\":\"${NEW_ID-9new}\"}" ;;
     forget) exit "${FORGET_RC:-0}" ;;
     tag) exit "${TAG_RC:-0}" ;;
     snapshots) [ -z "${SNAPSHOTS_RC:-}" ] || exit "$SNAPSHOTS_RC"
+      case "$2" in --*) ;; *)
+        printf "[{\"id\":\"%s\",\"hostname\":\"%s\",\"time\":\"2026-11-05T04:10:00Z\",\"tags\":[\"decolab\"]}]" "$2" "${NEW_HOST:-pi}"
+        exit ;;
+      esac
       case "$3" in
         decolab-unconfirmed|decolab-partial)
           new="[{\"id\":\"9new\",\"hostname\":\"pi\",\"time\":\"2026-11-05T04:10:00Z\",\"tags\":[\"decolab\",\"$3\"]}]"
@@ -268,7 +277,7 @@ restic_says() {
       esac ;;
     dump) if [ -n "${DUMP_WRONG:-}" ]; then echo other; else cat "${@: -1}"; fi ;;
     ls) [ -z "${LS_RC:-}" ] || exit "$LS_RC"
-      if [ "$2" = 9new ]; then find "$3" 2>/dev/null; else printf "%s" "${LS_OUT-}"; fi ;;
+      if [ "$2" = 9new ]; then find "$3" 2>/dev/null || :; else printf "%s" "${LS_OUT-}"; fi ;;
     check) printf "%s\n" "${CHECK_OUT-no errors were found}"; exit "${CHECK_RC:-0}" ;;
   esac'
 }
@@ -282,7 +291,7 @@ rm -rf "$data/nas" && mkdir -p "$data/nas" && echo doc >"$data/nas/doc.txt"
 : >"$FAKE_RESTIC_LOG"
 check "a good run: up" 0 "OK: snapshot of $now_stamp" -- off_run
 same "  Kuma got up" "$(kuma OFFSITE | cut -d' ' -f1)" "up"
-check "  the consistent local backup, photos and share" 0 "" -- grep -x -- "backup --tag decolab --tag decolab-unconfirmed --exclude-caches $backups/$now_stamp $data/immich/library/upload $data/immich/library/profile $data/nas" "$FAKE_RESTIC_LOG"
+check "  the consistent local backup, photos and share" 0 "" -- grep -x -- "backup --json --tag decolab --tag decolab-unconfirmed --exclude-caches $backups/$now_stamp $data/immich/library/upload $data/immich/library/profile $data/nas" "$FAKE_RESTIC_LOG"
 check "  read back from this run's snapshot" 0 "" -- grep -x -- "dump 9new $backups/$now_stamp/config.tar.gz" "$FAKE_RESTIC_LOG"
 check "  its content checked in the snapshot, not on the disk" 0 "" -- grep -x -- "ls 9new $data/nas" "$FAKE_RESTIC_LOG"
 check "  then tagged complete" 0 "" -- grep -x -- "tag --add decolab-complete --remove decolab-unconfirmed 9new" "$FAKE_RESTIC_LOG"
@@ -291,7 +300,7 @@ check "  never a live database directory" 1 "" -- grep -E "^backup .*($data/piho
 # --group-by host,tags: restic groups by host,paths by default, so a changed
 # folder list starts a new group and the old one never expires. Only the three
 # status tags: v0.3.1's snapshots (only "decolab") are never pruned here.
-check "  retention: status tags only, grouped by host and tag" 0 "" -- grep -x -- "forget --tag decolab-complete --tag decolab-partial --tag decolab-unconfirmed --group-by host,tags --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune" "$FAKE_RESTIC_LOG"
+check "  retention: this host only, status tags only, grouped by host and tag" 0 "" -- grep -x -- "forget --host pi --tag decolab-complete --tag decolab-partial --tag decolab-unconfirmed --group-by host,tags --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune" "$FAKE_RESTIC_LOG"
 # a missing source is no green run, and no prune: every snapshot without it
 # would count as a keeper, and the last ones with it would expire
 mv "$data/nas" "$data/nas.away"
@@ -299,7 +308,7 @@ mv "$data/nas" "$data/nas.away"
 check "the share is missing: down, named" 1 "WITHOUT these folders: $data/nas." -- off_run
 same "  Kuma got down" "$(kuma OFFSITE | cut -d' ' -f1)" "down"
 check "  ... and a message" 0 "WITHOUT these folders" -- telegrams
-check "  the rest is still copied, tagged partial" 0 "" -- grep -x -- "backup --tag decolab --tag decolab-partial --exclude-caches $backups/$now_stamp $data/immich/library/upload $data/immich/library/profile" "$FAKE_RESTIC_LOG"
+check "  the rest is still copied, tagged partial" 0 "" -- grep -x -- "backup --json --tag decolab --tag decolab-partial --exclude-caches $backups/$now_stamp $data/immich/library/upload $data/immich/library/profile" "$FAKE_RESTIC_LOG"
 check "  ... and read back" 0 "" -- grep -q "^dump " "$FAKE_RESTIC_LOG"
 check "  nothing pruned" 1 "" -- grep -q "^forget" "$FAKE_RESTIC_LOG"
 check "  never tagged complete" 1 "" -- grep -q "^tag --add decolab-complete" "$FAKE_RESTIC_LOG"
@@ -366,7 +375,22 @@ check "forget/prune fails: down" 1 "forget/prune failed" -- off_run FORGET_RC=1
 check "the complete tag cannot be set: down" 1 "cannot be tagged decolab-complete" -- off_run TAG_RC=1
 check "  nothing pruned" 1 "" -- grep -q "^forget" "$FAKE_RESTIC_LOG"
 check "the snapshot list cannot be read after the backup: down" 1 "snapshot list cannot be read" -- off_run SNAPSHOTS_RC=1
-check "no snapshot afterwards: down" 1 "no snapshot can be found" -- off_run NEW='[]'
+check "restic does not say which snapshot it made: down" 1 "does not say which snapshot it made" -- off_run NEW_ID=
+# another host's snapshot, made while this one ran, is newer: the id comes
+# from this run's own restic backup, never from "the newest in the list"
+racing='[{"id":"9new","hostname":"pi","time":"2026-11-05T04:10:00Z","tags":["decolab","decolab-unconfirmed"]},
+{"id":"o9","hostname":"other","time":"2026-11-05T04:11:00Z","tags":["decolab","decolab-unconfirmed"]}]'
+: >"$FAKE_RESTIC_LOG"
+check "another host's newer snapshot in the list: up" 0 "OK: snapshot" -- off_run NEW="$racing"
+check "  this run's snapshot tagged complete" 0 "" -- grep -x -- "tag --add decolab-complete --remove decolab-unconfirmed 9new" "$FAKE_RESTIC_LOG"
+check "  never the other host's" 1 "" -- grep -E "^(tag|dump|ls) o9( |$)" "$FAKE_RESTIC_LOG"
+# a folder that leaves while restic starts is not in the snapshot at all:
+# with no files in the history (a first backup) it must not pass as "empty"
+: >"$FAKE_RESTIC_LOG"
+check "the share leaves while restic starts, first backup: down" 1 "$data/nas (NOT IN the new snapshot" -- off_run BACKUP_MOVE="$data/nas"
+check "  nothing pruned" 1 "" -- grep -q "^forget" "$FAKE_RESTIC_LOG"
+check "  never tagged complete" 1 "" -- grep -q "^tag --add decolab-complete" "$FAKE_RESTIC_LOG"
+mv "$data/nas.raced" "$data/nas"
 : >"$FAKE_RESTIC_LOG"
 check "read-back differs: down" 1 "read-back failed" -- off_run DUMP_WRONG=1
 check "  never tagged complete, nothing pruned" 1 "" -- grep -qE "^(tag|forget)" "$FAKE_RESTIC_LOG"
@@ -388,11 +412,11 @@ hist='[{"id":"l1","hostname":"pi","time":"2026-10-01T04:10:00Z","tags":["decolab
 : >"$FAKE_RESTIC_LOG"
 check "partial snapshots older than the oldest complete one: dropped" 0 "OK: snapshot" -- off_run SNAPSHOTS="$hist"
 check "  exactly those of this host" 0 "" -- grep -x "forget p1 u1" "$FAKE_RESTIC_LOG"
-check "  before the prune" 0 "" -- awk '/^forget p1/{a=NR} /^forget --tag/{b=NR} END{exit !(a && b && a < b)}' "$FAKE_RESTIC_LOG"
+check "  before the prune" 0 "" -- awk '/^forget p1/{a=NR} /^forget --host/{b=NR} END{exit !(a && b && a < b)}' "$FAKE_RESTIC_LOG"
 : >"$FAKE_RESTIC_LOG"
-check "dropping them fails: down" 1 "cannot drop the partial snapshots" -- off_run SNAPSHOTS="$hist" FAKE_RESTIC="case \$1 in forget) [ \$2 = --tag ] || exit 1 ;; esac
+check "dropping them fails: down" 1 "cannot drop the partial snapshots" -- off_run SNAPSHOTS="$hist" FAKE_RESTIC="case \$1 in forget) [ \$2 = --host ] || exit 1 ;; esac
 $FAKE_RESTIC"
-check "  nothing pruned" 1 "" -- grep -q "^forget --tag" "$FAKE_RESTIC_LOG"
+check "  nothing pruned" 1 "" -- grep -q "^forget --host" "$FAKE_RESTIC_LOG"
 mv "$backups" "$backups.away"
 check "no complete local backup: down" 1 "no complete local backup" -- off_run
 mv "$backups.away" "$backups"

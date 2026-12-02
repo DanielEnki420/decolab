@@ -9,13 +9,15 @@
 #     live Postgres directory is no backup at all.
 #   - Immich's originals (upload/, library/, profile/)
 #   - the Samba share DATA_DIR/nas
-# Keeps 7 daily, 4 weekly, 6 monthly snapshots per status tag (below).
+# Keeps 7 daily, 4 weekly, 6 monthly snapshots per status tag (below), of
+# this host only: another Pi sharing the repository keeps its own.
 #
 # Every snapshot carries "decolab" and one more tag that says what it is:
 #   decolab-complete     every folder was there AND has its files in the
 #                        snapshot restic made, and the snapshot was read
 #                        back. The standard restore (RESTORE.md) takes only
-#                        these: "restore latest --tag decolab-complete".
+#                        these, of the host it names:
+#                        "restore latest --tag decolab-complete --host HOST".
 #   decolab-partial      a folder was missing, gone or suddenly empty: the rest is
 #                        saved anyway, but such a snapshot must never be the
 #                        one a restore picks by default
@@ -28,10 +30,13 @@
 #     does not exist: that needs restic init, once): on the original system a
 #     DNS answer that failed for a few seconds once cost a whole day of
 #     off-site protection, because the next run was 24 hours later
-#   - a fresh snapshot exists
+#   - restic names the snapshot it made (backup --json), so the checks below
+#     never look at another host's
 #   - config.tar.gz comes back from the new snapshot bit for bit: the folder
 #     is really in it and can be read
-#   - every data folder has files IN THE NEW SNAPSHOT, unless this host's
+#   - every data folder is IN THE NEW SNAPSHOT (a folder that goes away
+#     while restic runs is not: restic ls then says nothing at all) and has
+#     files in it, unless this host's
 #     last complete snapshot had none there either (read in full: a history
 #     restic reads only in part counts as unreadable)
 #   - only then: tagged complete, and forget/prune worked (or the repository
@@ -92,8 +97,9 @@ trap 'rm -rf "$tmp"' EXIT
 # a new system an empty share is normal. Compared with the last COMPLETE
 # snapshot, not the newest: after one night with the disk missing, the newest
 # has the folder empty too, and the second night would look normal and prune.
-missing="" gone=()
+missing="" gone=() optional=" "
 want() { # want DIR [optional]
+  [ "${2:-}" != optional ] || optional="$optional$1 "
   if [ -L "$1" ]; then
     missing="$missing $1 (a link, not a folder)"
   elif [ -d "$1" ]; then
@@ -121,7 +127,9 @@ while [ "$try" -le "$attempts" ]; do
     log "attempt $try of $attempts after $pause s"
     sleep "$pause"
   fi
-  "$restic" backup --tag "$tag" --tag "$kind" --exclude-caches "${paths[@]}"
+  # --json: the summary names the snapshot this run made. Taking "the newest
+  # in the list" instead could take another host's in a shared repository.
+  "$restic" backup --json --tag "$tag" --tag "$kind" --exclude-caches "${paths[@]}" >"$tmp/backup.json"
   rc=$?
   [ "$rc" -eq 0 ] && break
   # 10: the repository does not exist. Waiting will not create it.
@@ -141,14 +149,26 @@ snapshots_json() {
   cat "$tmp/snaps"
 }
 
-# This run's snapshot: the newest with its tag (the job lock keeps others out).
-new=$(snapshots_json --tag "$kind" | python3 -I -c 'import json, sys
-s = json.load(sys.stdin) or []
-if s:
-    print(s[-1]["id"], s[-1].get("hostname", ""))' 2>/dev/null) ||
+# This run's snapshot: the one its own restic backup reports, and the host
+# name restic recorded in it (history and pruning look at this host only).
+summary=$(python3 -I -c 'import json, sys
+for line in open(sys.argv[1]):
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(m, dict) and m.get("message_type") == "summary":
+        print(m.get("snapshot_id") or "-", m.get("files_new", "?"), m.get("files_changed", "?"), m.get("data_added", "?"))' "$tmp/backup.json" 2>/dev/null)
+read -r id files_new files_changed data_added <<<"$summary"
+case ${id:--} in -) fail "restic reported success, but does not say which snapshot it made" ;; esac
+log "restic: snapshot ${id:0:8}, $files_new new and $files_changed changed files, $data_added bytes added"
+# restic before 0.16.4 reports the short id: take the full one from the list.
+new=$(snapshots_json "$id" | python3 -I -c 'import json, sys
+s = json.load(sys.stdin)[0]
+print(s["id"], s["hostname"])' 2>/dev/null) ||
   fail "restic reported success, but the snapshot list cannot be read"
 read -r id host <<<"$new"
-[ -n "$id" ] || fail "restic reported success, but no snapshot can be found"
+[ -n "${host:-}" ] || fail "restic reported success, but the new snapshot names no host"
 
 probe=$latest/config.tar.gz
 if ! "$restic" dump "$id" "$probe" | cmp -s - "$probe"; then
@@ -173,9 +193,11 @@ for s in reversed(done[-1:] or snaps):  # restic lists the oldest first
     print(s["id"])' "$host" "$id" "$complete_tag" 2>/dev/null) || return 1
   history_read=1
 }
-# has_files SNAPSHOT DIR - 0: files in DIR, 1: none, 2: cannot be listed
+# has_files SNAPSHOT DIR - 0: files in DIR, 1: none, 2: cannot be listed,
+# 3: DIR itself is not in the snapshot (restic ls then says nothing, rc 0)
 has_files() {
   "$restic" ls "$1" "$2" >"$tmp/ls" 2>/dev/null || return 2
+  grep -qxF -- "$2" "$tmp/ls" || return 3
   grep -qF -- "$2/" "$tmp/ls"
 }
 # had_files DIR - 0: the history has files in DIR, 1: it has none, 2: the
@@ -185,7 +207,7 @@ had_files() {
   history_load || return 2
   for h in $history; do
     has_files "$h" "$1"
-    case $? in 0) return 0 ;; 2) return 2 ;; esac
+    case $? in 0) return 0 ;; 2) return 2 ;; esac # 3: not there either
   done
   return 1
 }
@@ -195,6 +217,14 @@ for d in "${paths[@]:1}"; do
     0) continue ;;
     2)
       missing="$missing $d (cannot be listed in the new snapshot)"
+      continue
+      ;;
+    3)
+      # it was there when the script looked, and gone when restic read it
+      case $optional in
+        *" $d "*) gone+=("$d") ;;
+        *) missing="$missing $d (NOT IN the new snapshot: it went away while restic ran)" ;;
+      esac
       continue
       ;;
   esac
@@ -228,7 +258,8 @@ fi
 
 # Pruned only after a confirmed complete snapshot, so the last complete ones
 # never expire while folders are missing. Only snapshots with one of the three
-# status tags: v0.3.1's (only "decolab") are never pruned automatically; some
+# status tags, and only this host's (--host: another Pi sharing the repository
+# keeps its own snapshots). v0.3.1's (only "decolab") are never pruned automatically; some
 # may be the last copy with files a partial night lost. RESTORE.md says how to
 # drop them by hand.
 # --group-by host,tags: without it restic groups by host,paths. Adding a folder
@@ -261,7 +292,7 @@ if [ -n "$old" ]; then
   "$restic" forget $old ||
     fail "cannot drop the partial snapshots older than the oldest complete one (rc=$?)"
 fi
-"$restic" forget --tag "$complete_tag" --tag "$tag-partial" --tag "$tag-unconfirmed" --group-by host,tags \
+"$restic" forget --host "$host" --tag "$complete_tag" --tag "$tag-partial" --tag "$tag-unconfirmed" --group-by host,tags \
   --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune ||
   fail "the backup ran, but forget/prune failed (rc=$?): the repository will fill up"
 

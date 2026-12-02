@@ -33,6 +33,8 @@ sed "s#^RESTIC_REPOSITORY=.*#RESTIC_REPOSITORY=$repo#" "$DECOLAB_CONF" >"$t_tmp/
 # Every restic call the script makes is logged, then handed to the real one.
 # FAIL_HISTORY=1: the look into the history fails. RACE_MOVE=PATH: PATH is
 # moved away just before "restic backup" starts (after the script looked).
+# RACE_OTHER=1: right after this run's backup, another host makes a snapshot
+# with the same tags (a second Pi sharing the repository).
 mkdir -p "$t_tmp/bin"
 log=$t_tmp/restic-calls.log
 cat >"$t_tmp/bin/restic" <<EOF
@@ -42,7 +44,12 @@ if [ -n "\${FAIL_HISTORY:-}" ]; then
   case "\$*" in "snapshots --tag decolab --json"|ls*) echo "Fatal: unable to open repository" >&2; exit 1 ;; esac
 fi
 if [ -n "\${RACE_MOVE:-}" ] && [ "\$1" = backup ]; then mv "\$RACE_MOVE" "$t_tmp/raced"; fi
-exec "$real_restic" "\$@"
+"$real_restic" "\$@"
+rc=\$?
+if [ -n "\${RACE_OTHER:-}" ] && [ "\$1" = backup ]; then
+  "$real_restic" backup -q --host other-host --tag decolab --tag decolab-unconfirmed "$data/nas" >/dev/null
+fi
+exit \$rc
 EOF
 chmod 755 "$t_tmp/bin/restic"
 off_run() { env DECOLAB_CONF="$t_tmp/restic.conf" RESTIC_BIN="$t_tmp/bin/restic" "$@" "$t_root/scripts/backup-offsite.sh" </dev/null; } # [VAR=value...]
@@ -57,12 +64,14 @@ echo face >"$data/immich/library/profile/1.jpg"
 known="the known file, $(date +%s)"
 printf '%s\n' "$known" >"$data/nas/doc.txt"
 
-# The standard restore from RESTORE.md, word for word, with the repository
-# and the target filled in.
+# The standard restore from RESTORE.md, word for word, with the repository,
+# this host's name (restic records the system's host name) and the target
+# filled in.
 doc_cmd=$(grep -E '^ *restic -r REPOSITORY restore ' "$t_root/RESTORE.md" | head -1 | sed 's/^ *//')
 same "RESTORE.md has a standard restore command" "$([ -n "$doc_cmd" ] && echo yes)" yes
 restore() { # restore TARGET - runs the documented command
   local cmd=${doc_cmd//REPOSITORY/$repo}
+  cmd=${cmd//HOST/$(uname -n)}
   cmd=${cmd//\~\/decolab-restore/$1}
   rm -rf "$1"
   # shellcheck disable=SC2086 # the documented command, split as a shell would
@@ -78,6 +87,7 @@ check "restic init" 0 "" -- rr init
 echo "a good night"
 : >"$log"
 check "the share with its file: up" 0 "OK: snapshot of $stamp" -- off_run
+same "  restic records this host's name as uname -n" "$(rr snapshots --json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)[-1]["hostname"])')" "$(uname -n)"
 check "  pruned" 0 "" -- grep -q "^forget" "$log"
 check "  the documented restore works" 0 "" -- restore "$t_tmp/restore"
 same "  ... and brings the known file" "$(restored)" "$known"
@@ -220,6 +230,32 @@ same "  the other host's older partial snapshot is untouched" "$(rr snapshots --
 rm -f "$data/nas/doc.txt"
 check "the other host: a newer complete snapshot, its share empty" 0 "" -- other decolab-complete
 check "the share empties here: red all the same" 1 "$data/nas (EMPTY" -- off_run
+check "  the documented restore takes this host's snapshot" 0 "" -- restore "$t_tmp/restore"
+same "  ... and brings the known file" "$(restored)" "$known"
 printf '%s\n' "$known" >"$data/nas/doc.txt"
+
+echo "review 2: another host's partial snapshots are not pruned here"
+rm -rf "$repo" && rr init -q
+for kind in partial partial partial partial; do other "decolab-$kind"; done
+check "a complete night here" 0 "OK: snapshot of $stamp" -- off_run
+same "  the other host's four partial snapshots are all still there" "$(rr snapshots --host other-host --json | python3 -I -c 'import json, sys; print(len(json.load(sys.stdin)))')" 4
+
+echo "review 2: another host's snapshot lands while this one runs"
+: >"$log"
+check "a night here, the other host right after: up" 0 "OK: snapshot of $stamp" -- off_run RACE_OTHER=1
+same "  the other host's new snapshot is not tagged complete" "$(rr snapshots --host other-host --tag decolab-complete --json | python3 -I -c 'import json, sys; print(len(json.load(sys.stdin)))')" 0
+same "  this host's is" "$(rr snapshots --host "$(uname -n)" --tag decolab-complete --json | python3 -I -c 'import json, sys; print(len(json.load(sys.stdin)))')" 2
+
+echo "review 2: the share leaves while restic starts, on the very first backup"
+rm -rf "$repo" && rr init -q
+: >"$log"
+check "no snapshot yet, the share leaves: red" 1 "" -- off_run RACE_MOVE="$data/nas"
+# restic 0.19 ends with 3 when a source is gone (backup failed); older ones may
+# end with 0, then the folder is missing from the snapshot. Red either way.
+# shellcheck disable=SC2016 # $1 is the inner shell's
+check "  says why" 0 "" -- bash -c 'case $1 in *"NOT IN the new snapshot"*|*"restic backup failed"*) exit 0 ;; esac; exit 1' _ "$out"
+check "  nothing pruned" 1 "" -- grep -q "^forget" "$log"
+same "  no snapshot tagged complete" "$(rr snapshots --tag decolab-complete --json | python3 -I -c 'import json, sys; print(len(json.load(sys.stdin)))')" 0
+mv "$t_tmp/raced" "$data/nas"
 
 t_finish

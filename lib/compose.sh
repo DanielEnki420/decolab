@@ -12,6 +12,7 @@
 #   decolab_compose STACK ARGS...   docker compose for STACK (core, immich, ...);
 #                                   COMPOSE_TIMEOUT_S limits how long it may take
 #   compose_plan STACK        containers whose image is not the compose file's
+#                             (rc 1: compose file unreadable, 2: Docker did not say)
 #   compose_wait_healthy WAIT SETTLE STEP NAME...   until healthy (see below)
 
 # decolab_stacks - core first, Uptime Kuma last: it joins the other stacks'
@@ -56,20 +57,37 @@ decolab_compose() {
 
 # compose_plan STACK - "STACK CONTAINER WANTED RUNNING" for every service whose
 # container does not run the image of the compose file; RUNNING is "-" when
-# there is no such container. Nothing when everything matches. Fails when the
-# compose file cannot be read. update.sh recreates what it lists, after a
-# backup; install.sh leaves a stack it lists to update.sh. One function for
-# both: if two copies drifted apart, an image could change without a backup.
+# there is no such container. Nothing when everything matches. update.sh
+# recreates what it lists, after a backup; install.sh leaves a stack it lists
+# to update.sh. One function for both: if two copies drifted apart, an image
+# could change without a backup.
+#
+# Returns 1 when the compose file cannot be read, 2 when Docker cannot say
+# which containers exist or which image they run, and prints nothing then.
+# A container counts as missing only when a listing of all containers worked
+# and does not name it: a failed "docker inspect" is not proof, and taking it
+# for "missing" once started a new image on an old database without a backup.
 compose_plan() {
-  local json name image running
+  local json services names name image running out=""
   json=$(decolab_compose "$1" config --format json 2>/dev/null) || return 1
+  services=$(printf '%s' "$json" | python3 -I -c 'import json, sys
+for k, v in json.load(sys.stdin).get("services", {}).items():
+    print(v.get("container_name", k), v.get("image", ""))' 2>/dev/null) || return 1
+  names=$(docker ps -a --format '{{.Names}}' 2>/dev/null) || return 2
   while read -r name image; do
     [ -n "$name" ] || continue
-    running=$(docker inspect -f '{{.Config.Image}}' "$name" 2>/dev/null) || running=-
-    [ "$running" = "$image" ] || printf '%s %s %s %s\n' "$1" "$name" "$image" "${running:--}"
-  done < <(printf '%s' "$json" | python3 -I -c 'import json, sys
-for k, v in json.load(sys.stdin).get("services", {}).items():
-    print(v.get("container_name", k), v.get("image", ""))' 2>/dev/null)
+    case $'\n'"$names"$'\n' in
+      *$'\n'"$name"$'\n'*) ;;
+      *)
+        out="$out$1 $name $image -"$'\n'
+        continue
+        ;;
+    esac
+    running=$(docker inspect -f '{{.Config.Image}}' "$name" 2>/dev/null) || return 2
+    [ -n "$running" ] || return 2
+    [ "$running" = "$image" ] || out="$out$1 $name $image $running"$'\n'
+  done <<<"$services"
+  printf '%s' "$out"
 }
 
 # compose_wait_healthy WAIT_S SETTLE_S STEP_S NAME... - waits for each

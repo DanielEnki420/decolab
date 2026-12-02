@@ -251,8 +251,11 @@ restic_says() {
     backup) [ -z "${BACKUP_RC:-}" ] || exit "$BACKUP_RC"
       n=$(grep -c "^backup" "$FAKE_RESTIC_LOG"); [ "$n" -gt "${BACKUP_FAILS:-0}" ] || exit 1 ;;
     forget) exit "${FORGET_RC:-0}" ;;
-    snapshots) one="[{\"time\":\"2026-11-04T04:10:00Z\"}]"; printf "%s" "${SNAPSHOTS-$one}" ;;
-    dump) if [ -n "${DUMP_WRONG:-}" ]; then echo other; else cat "$5"; fi ;;
+    tag) exit "${TAG_RC:-0}" ;;
+    snapshots) [ -z "${SNAPSHOTS_RC:-}" ] || exit "$SNAPSHOTS_RC"
+      one="[{\"id\":\"5a1b\",\"time\":\"2026-11-04T04:10:00Z\",\"tags\":[\"decolab\",\"decolab-complete\"]}]"
+      printf "%s" "${SNAPSHOTS-$one}" ;;
+    dump) if [ -n "${DUMP_WRONG:-}" ]; then echo other; else cat "${@: -1}"; fi ;;
     ls) printf "%s" "${LS_OUT-}" ;;
     check) printf "%s\n" "${CHECK_OUT-no errors were found}"; exit "${CHECK_RC:-0}" ;;
   esac'
@@ -267,7 +270,10 @@ rm -rf "$data/nas" && mkdir -p "$data/nas" && echo doc >"$data/nas/doc.txt"
 : >"$FAKE_RESTIC_LOG"
 check "a good run: up" 0 "OK: snapshot of $now_stamp" -- off_run
 same "  Kuma got up" "$(kuma OFFSITE | cut -d' ' -f1)" "up"
-check "  the consistent local backup, photos and share" 0 "" -- grep -x -- "backup --tag decolab --exclude-caches $backups/$now_stamp $data/immich/library/upload $data/immich/library/profile $data/nas" "$FAKE_RESTIC_LOG"
+check "  the consistent local backup, photos and share" 0 "" -- grep -x -- "backup --tag decolab --tag decolab-unconfirmed --exclude-caches $backups/$now_stamp $data/immich/library/upload $data/immich/library/profile $data/nas" "$FAKE_RESTIC_LOG"
+check "  read back from this run's snapshot" 0 "" -- grep -x -- "dump 5a1b $backups/$now_stamp/config.tar.gz" "$FAKE_RESTIC_LOG"
+check "  then tagged complete" 0 "" -- grep -x -- "tag --add decolab-complete --remove decolab-unconfirmed 5a1b" "$FAKE_RESTIC_LOG"
+same "  in this order: back up, read back, tag, prune" "$(grep -v '^ls \|^snapshots --tag decolab --json$' "$FAKE_RESTIC_LOG" | cut -d' ' -f1 | tr '\n' ' ')" "backup snapshots dump tag forget "
 check "  never a live database directory" 1 "" -- grep -E "^backup .*($data/pihole|$data/vaultwarden|$data/uptime-kuma|immich/postgres|thumbs)" "$FAKE_RESTIC_LOG"
 # --group-by host,tags: restic groups by host,paths by default, so a changed
 # folder list starts a new group and the old one never expires
@@ -279,9 +285,10 @@ mv "$data/nas" "$data/nas.away"
 check "the share is missing: down, named" 1 "WITHOUT these folders: $data/nas." -- off_run
 same "  Kuma got down" "$(kuma OFFSITE | cut -d' ' -f1)" "down"
 check "  ... and a message" 0 "WITHOUT these folders" -- telegrams
-check "  the rest is still copied" 0 "" -- grep -x -- "backup --tag decolab --exclude-caches $backups/$now_stamp $data/immich/library/upload $data/immich/library/profile" "$FAKE_RESTIC_LOG"
+check "  the rest is still copied, tagged partial" 0 "" -- grep -x -- "backup --tag decolab --tag decolab-partial --exclude-caches $backups/$now_stamp $data/immich/library/upload $data/immich/library/profile" "$FAKE_RESTIC_LOG"
 check "  ... and read back" 0 "" -- grep -q "^dump " "$FAKE_RESTIC_LOG"
 check "  nothing pruned" 1 "" -- grep -q "^forget" "$FAKE_RESTIC_LOG"
+check "  never tagged complete" 1 "" -- grep -q "^tag" "$FAKE_RESTIC_LOG"
 mv "$data/nas.away" "$data/nas"
 mv "$data/immich/library/upload" "$data/upload.away"
 check "the photo originals are missing: down" 1 "WITHOUT these folders: $data/immich/library/upload." -- off_run
@@ -289,13 +296,21 @@ mv "$data/upload.away" "$data/immich/library/upload"
 mv "$data/nas" "$data/nas.away" && ln -s "$data/immich/library/profile" "$data/nas"
 check "the share swapped for a link: down" 1 "$data/nas (a link, not a folder)" -- off_run
 rm -f "$data/nas" && mv "$data/nas.away" "$data/nas"
-# an empty folder: missing if the last snapshot had files in it (a disk not
-# mounted), normal on a new system
+# an empty folder: missing if the last complete snapshot had files in it (a
+# disk not mounted), normal on a new system
 mv "$data/nas" "$data/nas.away" && mkdir "$data/nas"
 : >"$FAKE_RESTIC_LOG"
-check "the share is empty, the last snapshot had files: down" 1 "$data/nas (EMPTY, the last snapshot has files in it)" -- off_run LS_OUT="$data/nas
+check "the share is empty, the last complete snapshot had files: down" 1 "$data/nas (EMPTY, the off-site copy has files in it)" -- off_run LS_OUT="$data/nas
 $data/nas/doc.txt
 "
+check "  nothing pruned" 1 "" -- grep -q "^forget" "$FAKE_RESTIC_LOG"
+check "  compared with the last complete snapshot" 0 "" -- grep -x -- "ls 5a1b $data/nas" "$FAKE_RESTIC_LOG"
+: >"$FAKE_RESTIC_LOG"
+check "the share is empty, the history cannot be read: down" 1 "$data/nas (EMPTY, and the snapshot history cannot be read)" -- off_run FAKE_RESTIC='case "$*" in "snapshots --tag decolab --json") exit 1 ;; snapshots*) printf "[{\"id\":\"5b2c\"}]" ;; dump*) cat "${@: -1}" ;; esac'
+check "  the rest is still copied, tagged partial" 0 "" -- grep -q -- "^backup --tag decolab --tag decolab-partial " "$FAKE_RESTIC_LOG"
+check "  nothing pruned" 1 "" -- grep -q "^forget" "$FAKE_RESTIC_LOG"
+: >"$FAKE_RESTIC_LOG"
+check "the share is empty, restic ls fails: down" 1 "$data/nas (EMPTY, and the snapshot history cannot be read)" -- off_run FAKE_RESTIC='case $1 in ls) exit 1 ;; snapshots) printf "[{\"id\":\"5a1b\",\"tags\":[\"decolab\",\"decolab-complete\"]}]" ;; dump) cat "${@: -1}" ;; esac'
 check "  nothing pruned" 1 "" -- grep -q "^forget" "$FAKE_RESTIC_LOG"
 check "the share is empty, as it was before: up" 0 "OK: snapshot" -- off_run LS_OUT="$data/nas
 "
@@ -304,7 +319,7 @@ rmdir "$data/nas" && mv "$data/nas.away" "$data/nas"
 check "library/ is optional (Immich's storage template off): up" 0 "OK: snapshot" -- off_run
 same "  Kuma up again" "$(kuma OFFSITE | cut -d' ' -f1)" "up"
 check "  ... and pruned" 0 "" -- grep -q "^forget" "$FAKE_RESTIC_LOG"
-check "  a full folder needs no look into the repository" 1 "" -- grep -qF "ls --tag decolab latest $data/nas" "$FAKE_RESTIC_LOG"
+check "  a full folder needs no look into the repository" 1 "" -- grep -q "^ls .*$data/nas$" "$FAKE_RESTIC_LOG"
 : >"$FAKE_RESTIC_LOG"
 check "two failed attempts, the third works: up" 0 "attempt 3 of 3" -- off_run BACKUP_FAILS=2
 : >"$FAKE_RESTIC_LOG"
@@ -314,8 +329,33 @@ check "  ... and a message" 0 "failed 3 times" -- telegrams
 check "no repository (restic rc 10): down, says restic init" 1 "create it once with restic init" -- off_run BACKUP_RC=10
 same "  ... at once, without more attempts" "$(grep -c "^backup" "$FAKE_RESTIC_LOG")" 1
 check "forget/prune fails: down" 1 "forget/prune failed" -- off_run FORGET_RC=1
+: >"$FAKE_RESTIC_LOG"
+check "the complete tag cannot be set: down" 1 "cannot be tagged decolab-complete" -- off_run TAG_RC=1
+check "  nothing pruned" 1 "" -- grep -q "^forget" "$FAKE_RESTIC_LOG"
+check "the snapshot list cannot be read after the backup: down" 1 "snapshot list cannot be read" -- off_run SNAPSHOTS_RC=1
 check "no snapshot afterwards: down" 1 "no snapshot can be found" -- off_run SNAPSHOTS='[]'
+: >"$FAKE_RESTIC_LOG"
 check "read-back differs: down" 1 "read-back failed" -- off_run DUMP_WRONG=1
+check "  never tagged complete, nothing pruned" 1 "" -- grep -qE "^(tag|forget)" "$FAKE_RESTIC_LOG"
+: >"$FAKE_RESTIC_LOG"
+check "a good run does not drop snapshots one by one when nothing is old" 0 "OK: snapshot" -- off_run
+check "  ... no forget by id" 1 "" -- grep -E "^forget [0-9a-z]+$" "$FAKE_RESTIC_LOG"
+# partial and unconfirmed groups get nothing new: older than the oldest
+# complete snapshot they go; v0.3.1's (only "decolab") stay
+hist='[{"id":"l1","time":"2026-10-01T04:10:00Z","tags":["decolab"]},
+{"id":"p1","time":"2026-11-01T04:10:00Z","tags":["decolab","decolab-partial"]},
+{"id":"u1","time":"2026-11-02T02:00:00Z","tags":["decolab","decolab-unconfirmed"]},
+{"id":"c1","time":"2026-11-02T04:10:00.123456789+01:00","tags":["decolab","decolab-complete"]},
+{"id":"p2","time":"2026-11-03T04:10:00Z","tags":["decolab","decolab-partial"]},
+{"id":"u9","time":"2026-11-04T04:10:00Z","tags":["decolab","decolab-unconfirmed"]}]'
+: >"$FAKE_RESTIC_LOG"
+check "partial snapshots older than the oldest complete one: dropped" 0 "OK: snapshot" -- off_run SNAPSHOTS="$hist"
+check "  exactly those" 0 "" -- grep -x "forget p1 u1" "$FAKE_RESTIC_LOG"
+check "  before the prune" 0 "" -- awk '/^forget p1/{a=NR} /^forget --tag/{b=NR} END{exit !(a && b && a < b)}' "$FAKE_RESTIC_LOG"
+: >"$FAKE_RESTIC_LOG"
+check "dropping them fails: down" 1 "cannot drop the partial snapshots" -- off_run SNAPSHOTS="$hist" FAKE_RESTIC="case \$1 in forget) [ \$2 = --tag ] || exit 1 ;; esac
+$FAKE_RESTIC"
+check "  nothing pruned" 1 "" -- grep -q "^forget --tag" "$FAKE_RESTIC_LOG"
 mv "$backups" "$backups.away"
 check "no complete local backup: down" 1 "no complete local backup" -- off_run
 mv "$backups.away" "$backups"

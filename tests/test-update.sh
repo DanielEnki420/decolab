@@ -18,6 +18,7 @@ cp -R "$t_root/lib" "$t_root/bin" "$t_root/config" "$t_root/scripts" "$t_root/co
 cat >"$tree/scripts/backup.sh" <<EOF
 #!/bin/sh
 echo ran >>"$t_tmp/backup.calls"
+echo backup >>"$t_tmp/running.log"
 mkdir -p "$t_tmp/data/backups/\$(date +%Y-%m-%d_%H-%M)"
 EOF
 commit() { git -C "$tree" add -A && git -C "$tree" -c user.name=t -c user.email=t@example.org commit -qm "$1"; }
@@ -52,6 +53,8 @@ for line in open(sys.argv[1]):
     m = re.match(r"    (container_name|image): *(\S+)", line)
     if m and name:
         services[name][m.group(1)] = m.group(2)
+# networks and volumes look like services to this little parser: no image
+services = {k: v for k, v in services.items() if v.get("image")}
 if sys.argv[2] == "json":
     json.dump({"services": services}, sys.stdout)
 else:
@@ -64,9 +67,10 @@ case $file in */stacks/*) stack=${file%/compose.yml} stack=${stack##*/} ;; esac
 svc() { python3 -I "$(dirname "$RUNNING")/svc.py" "$file" "$1"; }
 case $1 in
   info) dirname "$RUNNING" ;;
+  ps) [ -z "${PS_BAD:-}" ] || exit 1; ls "$RUNNING" ;;
   inspect)
     case "$*" in
-      *Config.Image*) cat "$RUNNING/$4" 2>/dev/null || exit 1 ;;
+      *Config.Image*) [ -z "${INSPECT_BAD:-}" ] || exit 1; cat "$RUNNING/$4" 2>/dev/null || exit 1 ;;
       *State.Status*) echo "${STATE:-running none 0}" ;;
       *) [ "$2" != watchtower ] ;;
     esac ;;
@@ -129,6 +133,17 @@ git -C "$tree" checkout -q v1.0.0 && run_release && git -C "$tree" checkout -q v
 rm -rf "$t_tmp/data/backups" && mkdir -p "$t_tmp/data/backups/2020-01-01_03-00"
 check "an old backup: a new one first" 0 "making one first" -- up
 same "  backup.sh ran once" "$(wc -l <"$t_tmp/backup.calls" | tr -d ' ')" "1"
+same "  the backup ran before the first new image started" "$(tr '\n' ' ' <"$RUNNING.log")" "pull core pull vaultwarden backup up core up vaultwarden "
+
+git -C "$tree" checkout -q v1.0.0 && run_release && git -C "$tree" checkout -q v1.1.0 && fresh_backup
+check "Docker cannot list the containers: nothing changed" 1 "cannot tell which containers run which image" -- env PS_BAD=1 "$tree/scripts/update.sh"
+check "  ... nothing pulled, backed up or recreated" 0 "" -- test ! -e "$RUNNING.log"
+check "Docker cannot say which image runs: nothing changed" 1 "cannot tell which containers run which image" -- env INSPECT_BAD=1 "$tree/scripts/update.sh"
+check "  ... nothing pulled, backed up or recreated" 0 "" -- test ! -e "$RUNNING.log"
+git -C "$tree" checkout -q v1.0.0 && run_release && git -C "$tree" checkout -q v1.1.0 && fresh_backup
+rm -f "$RUNNING/vaultwarden"
+check "a container proven missing: created, like a changed one" 0 "recreated pihole vaultwarden" -- up
+check "  ... it was named as missing" 0 "" -- grep -q "^up vaultwarden" "$RUNNING.log"
 
 git -C "$tree" checkout -q v1.0.0 && run_release && git -C "$tree" checkout -q v1.1.0 && fresh_backup
 check "a pull fails: nothing changed" 1 "pulling core failed: nothing changed" -- env PULL_BAD=1 "$tree/scripts/update.sh"

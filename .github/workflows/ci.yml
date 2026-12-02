@@ -41,6 +41,11 @@ jobs:
           "$RUNNER_TEMP/lint/bin/pip" install --quiet --disable-pip-version-check --retries 5 \
             --only-binary :all: --require-hashes -r "$GITHUB_WORKSPACE/tools/requirements-lint.txt"
           echo "$RUNNER_TEMP/lint/bin" >> "$GITHUB_PATH"
+          # tests/test-offsite-restic.sh: the off-site copy against a real
+          # restic, from Ubuntu's signed archive (the one Debian-based hosts run)
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends restic
+          restic version
       - name: shellcheck, Python syntax, ruff, mypy, guard, gitleaks
         run: tools/check.sh lint
       # promtool, percli, unbound-checkconf and compose run in Docker; the hook

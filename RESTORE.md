@@ -24,9 +24,18 @@ emergency sheet (INSTALL.md, step 6). You also need a way into the off-site
 server, for example an SSH key you keep somewhere else.
 
 If the photo originals or the Samba share are missing when the off-site copy
-runs (or empty while the last snapshot had files: a disk that is not
-mounted), it still copies the rest, reports red and prunes nothing until they
-are back, so the last complete snapshots do not expire.
+runs (or empty while the last complete snapshot had files: a disk that is not
+mounted), it still copies the rest, tagged `decolab-partial`, reports red and
+prunes nothing until they are back, so the last complete snapshots do not
+expire. The same happens when the snapshot history cannot be read to tell an
+empty share from a lost one. A folder you emptied on purpose stays red, too:
+put one file in it (`touch /mnt/data/nas/.decolab-keep`). Partial snapshots
+older than the oldest complete one are dropped after a complete run.
+
+Snapshots made by v0.3.1 or before carry only the tag `decolab` and are never
+dropped automatically (some may be partial copies). Once complete snapshots
+cover the time you want to keep, remove them by hand:
+`restic -r REPOSITORY forget --tag decolab --keep-tag decolab-complete --keep-tag decolab-partial --keep-tag decolab-unconfirmed --prune`.
 
 Not backed up, on purpose: Pi-hole's query history, Prometheus' metrics,
 Immich's thumbnails and transcoded videos (Immich makes them again).
@@ -41,12 +50,26 @@ directory ending in `-incomplete` had errors that night; use the one before.
 
   ```bash
   restic -r REPOSITORY snapshots --tag decolab
-  restic -r REPOSITORY restore latest --tag decolab --target ~/decolab-restore
+  restic -r REPOSITORY restore latest --tag decolab-complete --target ~/decolab-restore
   ```
 
   restic asks for the password from your emergency sheet. The restored files
   keep their full paths, for example
   `~/decolab-restore/mnt/data/backups/<date>/`.
+
+  `--tag decolab-complete` takes the newest snapshot that held every folder
+  and was read back after the backup. A night with the data disk missing
+  still makes a snapshot of the rest (tagged `decolab-partial`), but a
+  restore never picks it by mistake. The test `tests/test-offsite-restic.sh`
+  runs exactly this command.
+
+  **"no snapshot found"** with this command means the repository has no
+  confirmed complete snapshot yet: it was made by Decolab v0.3.1 or before
+  (those snapshots carry only `decolab` and may be partial), and no complete
+  run has happened since. Then pick one by hand: `snapshots --tag decolab`
+  lists them, `restic -r REPOSITORY ls ID /mnt/data/nas | head` shows whether
+  one holds your files, and `restore ID --target ~/decolab-restore` restores
+  it.
 
 Below, `B` stands for that backup directory, and `U` for the folder that
 holds the share: `USB_BACKUP_DIR` on the USB disk, or

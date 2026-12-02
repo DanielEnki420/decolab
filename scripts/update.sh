@@ -90,7 +90,12 @@ fi
 # "STACK CONTAINER WANTED RUNNING" per service; RUNNING "-" if missing.
 plan=""
 for s in $stacks; do
-  out=$(compose_plan "$s") || die "$s: cannot read the compose file"
+  out=$(compose_plan "$s")
+  case $? in
+    0) ;;
+    2) die "$s: Docker did not answer: cannot tell which containers run which image. Nothing changed; try again" ;;
+    *) die "$s: cannot read the compose file" ;;
+  esac
   [ -z "$out" ] || plan="$plan$out"$'\n'
 done
 if [ -z "$plan" ]; then

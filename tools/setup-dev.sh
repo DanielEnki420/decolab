@@ -11,7 +11,8 @@ root=$(git rev-parse --show-toplevel)
 words=${DECOLAB_GUARD_WORDS:-$HOME/.config/decolab/guard-words.txt}
 missing=0
 
-for tool in git gitleaks shellcheck; do
+# restic: tests/test-offsite-restic.sh runs the off-site copy against a real one
+for tool in git gitleaks shellcheck restic; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "setup-dev: $tool is missing" >&2
     missing=1

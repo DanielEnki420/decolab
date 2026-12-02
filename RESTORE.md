@@ -24,9 +24,28 @@ emergency sheet (INSTALL.md, step 6). You also need a way into the off-site
 server, for example an SSH key you keep somewhere else.
 
 If the photo originals or the Samba share are missing when the off-site copy
-runs (or empty while the last snapshot had files: a disk that is not
-mounted), it still copies the rest, reports red and prunes nothing until they
-are back, so the last complete snapshots do not expire.
+runs (or empty while the last complete snapshot had files: a disk that is not
+mounted), it still copies the rest, tagged `decolab-partial`, reports red and
+prunes nothing until they are back, so the last complete snapshots do not
+expire. "Empty" is judged on the snapshot restic really made, so a disk that
+drops out while the backup starts is caught too, also when the folder is not
+in the snapshot at all. The same happens when the
+snapshot history cannot be read in full to tell an empty share from a lost
+one, and when Immich's `library/` disappears after it held files. A folder
+you emptied on purpose stays red, too: put one file in it
+(`touch /mnt/data/nas/.decolab-keep`). After a complete run, this host's
+partial snapshots older than its oldest complete one are dropped; automatic
+pruning touches only this host's snapshots with one of the three status tags.
+Another machine sharing the repository keeps its own.
+
+Snapshots made by v0.3.1 or before carry only the tag `decolab` and are never
+dropped automatically (some may be partial copies). Once complete snapshots
+cover the time you want to keep, remove them by hand, for one Pi at a time
+(`HOST`: its host name, the `Host` column of `snapshots`):
+`restic -r REPOSITORY forget --host HOST --tag decolab --keep-tag decolab-complete --keep-tag decolab-partial --keep-tag decolab-unconfirmed --group-by host --prune`.
+`--host` keeps another Pi's snapshots in the same repository; `--group-by
+host` puts that Pi's old and new snapshots in one group, so restic does not
+refuse because an old one is the last of its own group.
 
 Not backed up, on purpose: Pi-hole's query history, Prometheus' metrics,
 Immich's thumbnails and transcoded videos (Immich makes them again).
@@ -41,12 +60,29 @@ directory ending in `-incomplete` had errors that night; use the one before.
 
   ```bash
   restic -r REPOSITORY snapshots --tag decolab
-  restic -r REPOSITORY restore latest --tag decolab --target ~/decolab-restore
+  restic -r REPOSITORY restore latest --tag decolab-complete --host HOST --target ~/decolab-restore
   ```
 
-  restic asks for the password from your emergency sheet. The restored files
+  `HOST` is the old Pi's host name: the `Host` column of the first command.
+  Without `--host`, `latest` could pick another machine's copy if one
+  shares the repository. restic asks for the password from your emergency
+  sheet. The restored files
   keep their full paths, for example
   `~/decolab-restore/mnt/data/backups/<date>/`.
+
+  `--tag decolab-complete --host HOST` takes that Pi's newest snapshot that held every folder
+  and was read back after the backup. A night with the data disk missing
+  still makes a snapshot of the rest (tagged `decolab-partial`), but a
+  restore never picks it by mistake. The test `tests/test-offsite-restic.sh`
+  runs exactly this command.
+
+  **"no snapshot found"** with this command means the repository has no
+  confirmed complete snapshot yet: it was made by Decolab v0.3.1 or before
+  (those snapshots carry only `decolab` and may be partial), and no complete
+  run has happened since. Then pick one by hand: `snapshots --tag decolab`
+  lists them, `restic -r REPOSITORY ls ID /mnt/data/nas | head` shows whether
+  one holds your files, and `restore ID --target ~/decolab-restore` restores
+  it.
 
 Below, `B` stands for that backup directory, and `U` for the folder that
 holds the share: `USB_BACKUP_DIR` on the USB disk, or
@@ -55,8 +91,11 @@ holds the share: `USB_BACKUP_DIR` on the USB disk, or
 ## 2. Set up the new system
 
 Follow [INSTALL.md](INSTALL.md) steps 1 to 3: system, Docker, Tailscale,
-data disk, the checkout in `DECOLAB_DIR`. Use the **same user name** and the
-same Decolab release as before, if you know it.
+data disk, the checkout in `DECOLAB_DIR`. Use the **same user name**, the
+**same host name** (`HOST` above) and the same Decolab release as before, if
+you know it. The off-site copy compares and prunes per host name: under a new
+name, the old Pi's snapshots are never pruned, and an empty share is not
+compared with them.
 
 If the Pi was in your tailnet: remove the old machine in the Tailscale admin
 console first. Then the new one gets the same name, and `TAILNET_NAME`

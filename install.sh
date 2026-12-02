@@ -868,27 +868,46 @@ if [ -n "$hw_list" ]; then item note "hardware:$hw_list"; else item note "no Pi 
 
 # --- stacks --------------------------------------------------------------------
 section "Stacks"
-# held_stacks - the stacks whose RUNNING containers would get another image:
-# those are update.sh's (a backup first: Immich, Vaultwarden and Kuma migrate
-# their databases on a new image). A stack whose containers all match, or
-# only lack some (a new module or service), starts here. After a restore
-# nothing is held: the data comes from a backup, and a held stack could never
-# be checked, so the restore would never be confirmed.
-held_stacks() {
-  local s
-  [ "$restore_done" = 0 ] || return 0
-  for s in $(decolab_stacks); do
-    compose_plan "$s" 2>/dev/null | awk '$4 != "-" { found = 1 } END { exit !found }' && echo "$s"
-  done
-  return 0
-}
-held="" start=""
+# The plan of every stack (lib/compose.sh, compose_plan):
+#   held     RUNNING containers would get another image: those are update.sh's
+#            (a backup first: Immich, Vaultwarden and Kuma migrate their
+#            databases on a new image)
+#   unknown  the compose file or Docker could not say what runs: left exactly
+#            as it is, with an error. A container Docker did not report is not
+#            a missing one; starting the stack could put a new image on an old
+#            database without the backup.
+#   start    everything matches, or containers are proven missing (a new
+#            module or service)
+# After a restore nothing is held: the data comes from a backup, and a held
+# stack could never be checked, so the restore would never be confirmed. An
+# unknown one is not started even then.
+held="" start="" unknown=""
 if [ "$late_ok" = 1 ]; then
-  held=$(held_stacks | tr '\n' ' ')
   for s in $(decolab_stacks); do
-    case " $held " in *" $s "*) ;; *) start="$start $s" ;; esac
+    plan=$(compose_plan "$s")
+    case $? in
+      0) ;;
+      2)
+        unknown="$unknown $s"
+        item ERROR "$s: left as it is: Docker did not answer, so the installer cannot tell which containers run which image. Run ./install.sh again"
+        fails=$((fails + 1))
+        continue
+        ;;
+      *)
+        unknown="$unknown $s"
+        item ERROR "$s: left as it is: cannot tell which containers run which image, its compose file cannot be read (bin/decolab-compose $s config)"
+        fails=$((fails + 1))
+        continue
+        ;;
+    esac
+    if [ "$restore_done" = 0 ] && printf '%s\n' "$plan" | awk '$4 != "-" && $4 != "" { found = 1 } END { exit !found }'; then
+      held="$held$s "
+    else
+      start="$start $s"
+    fi
   done
   [ -z "$held" ] || todo "Update: new images for ${held}- left running as they are. Run  scripts/update.sh --dry-run  then  scripts/update.sh  (it makes a backup first)"
+  [ -z "$unknown" ] || todo "Stacks left as they are:$unknown - Docker or the compose file did not answer. Run ./install.sh again"
 fi
 if [ "$late_ok" = 0 ]; then
   item wait "nothing started: restore the data (RESTORE.md), then ./install.sh --restore-done"
@@ -916,6 +935,7 @@ else
   done
   # pulled all the same: update.sh is quicker then; started only the others
   [ -z "$stacks" ] || stacks=$start
+  [ -z "$unknown" ] || stacks_ok=0
   [ -z "$held" ] || item hold "for scripts/update.sh (new images): $held"
   names=""
   for s in $stacks; do

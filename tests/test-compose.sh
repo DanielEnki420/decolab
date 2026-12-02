@@ -36,6 +36,26 @@ for f in compose/core.yml stacks/immich/compose.yml stacks/vaultwarden/compose.y
   refute "$f uses no undefined variable" "variable is not set"
 done
 
+named() { # COMPOSE-FILE [EXTRA-ENV-FILE] - fails naming services without container_name
+  local extra=()
+  [ -n "${2:-}" ] && extra=(--env-file "$2")
+  SECRETS_DIR=$secrets docker compose --env-file "$t_root/decolab.conf.example" \
+    --env-file "$secrets/runtime.env" --env-file "$secrets/compose-secrets.env" \
+    "${extra[@]+"${extra[@]}"}" -f "$t_root/$1" config --format json |
+    python3 -I -c 'import json, sys
+bad = [k for k, v in json.load(sys.stdin)["services"].items() if not v.get("container_name")]
+sys.exit("without container_name: " + " ".join(bad) if bad else 0)'
+}
+# compose_plan (lib/compose.sh) finds a service's container by container_name:
+# without one, the container is "project-service-1", would always count as
+# missing, and install.sh would start a new image without update.sh's backup.
+for f in compose/core.yml stacks/immich/compose.yml stacks/vaultwarden/compose.yml \
+  stacks/uptime-kuma/compose.yml stacks/watchtower/compose.yml; do
+  envfile=""
+  [ "$f" = stacks/immich/compose.yml ] && envfile=$secrets/immich.env
+  check "$f: every service has a container_name" 0 "" -- named "$f" "$envfile"
+done
+
 check "core: Pi-hole forwards only to Unbound" 0 'FTLCONF_dns_upstreams: 172.20.0.2#5335' -- render compose/core.yml
 check "core: web UIs on WEB_UI_ADDRESS" 0 'host_ip: 127.0.0.1' -- render compose/core.yml
 refute "core: no v5 Pi-hole variables" "WEBPASSWORD"

@@ -67,6 +67,7 @@ export FAKE_DOCKER='case "$*" in
   "info --format {{.ServerVersion}}") echo "${FAKE_DOCKER_VERSION:-29.1.2}" ;;
   inspect\ -f*) echo "running none 0" ;;
   inspect*) exit 1 ;;
+  *"config --format json") echo "{\"services\":{}}" ;;
 esac'
 export FAKE_SYSTEMCTL_DIR=$t_tmp/units
 export FAKE_SYSTEMCTL='mkdir -p "$FAKE_SYSTEMCTL_DIR"
@@ -149,7 +150,8 @@ check "  the classic store: fine" 0 "Docker keeps images in its classic store" -
 FAKE_SS_PORTS=53 FAKE_RESOLVED=1 check "port 53 held by systemd-resolved: stop" 1 "systemd-resolved's stub listener" -- inst --fresh
 FAKE_SS_PORTS=445 check "port 445 held by another program: stop" 1 "port 445 is in use" -- inst --fresh
 FAKE_SS_PORTS=53 FAKE_DOCKER='case "$*" in "compose version --short") echo 2.29.1 ;; info) echo ok ;; "info --format {{json .DefaultAddressPools}}") echo "$FAKE_DOCKER_POOLS" ;; "info --format {{json .DriverStatus}}") echo "$FAKE_DOCKER_DRIVER" ;; "info --format {{.ServerVersion}}") echo 29.1.2 ;;
-  "ps -q --filter publish=53") echo abc123 ;; inspect\ -f*) echo "running none 0" ;; inspect*) exit 1 ;; esac' \
+  "ps -q --filter publish=53") echo abc123 ;; inspect\ -f*) echo "running none 0" ;; inspect*) exit 1 ;;
+  *"config --format json") echo "{\"services\":{}}" ;; esac' \
   check "  ... by Decolab's own Pi-hole: fine" 0 "" -- inst --dry-run --fresh
 INSTALL_DETECT_HW_NVME=yes check "  mounted: fine" 0 "is on the NVMe disk (/dev/nvme0n1p1)" -- inst --dry-run --fresh
 box hard 's/^HARDENING=.*/HARDENING=yes/'
@@ -280,6 +282,7 @@ oldimg="pihole/pihole@sha256:$(printf 'b%.0s' $(seq 64))"
 hold_fake='case "$*" in
   *"compose/core.yml config --format json") printf "{\"services\":{\"pihole\":{\"container_name\":\"pihole\",\"image\":\"%s\"}}}" "$FAKE_PIHOLE_WANTS"; exit 0 ;;
   *"compose/core.yml config") echo "    container_name: pihole"; exit 0 ;;
+  "ps -a --format {{.Names}}") [ -z "${FAKE_PIHOLE_RUNS:-}" ] || echo pihole; exit 0 ;;
   "inspect -f {{.Config.Image}} pihole") [ -n "${FAKE_PIHOLE_RUNS:-}" ] || exit 1; echo "$FAKE_PIHOLE_RUNS"; exit 0 ;;
   "inspect -f {{.State.Status}}"*" pihole") echo "${FAKE_PIHOLE_STATE:-running healthy 0}"; exit 0 ;;
 esac'
@@ -300,6 +303,47 @@ check "  ... started" 0 "" -- grep -E "compose/core\.yml up -d" "$FAKE_DOCKER_LO
 : >"$FAKE_DOCKER_LOG"
 check "no such container yet (a new service): started" 0 "running and healthy: pihole" -- hold ""
 check "  ... started" 0 "" -- grep -E "compose/core\.yml up -d" "$FAKE_DOCKER_LOG"
+
+echo "Docker fails the inventory once: a database with an old image"
+# Vaultwarden's database lives in its container, which runs an old image. The
+# first look at which containers exist and which image they run fails; Docker
+# answers again right after (the compose up would work). Not knowing is not
+# "missing": the stack must stay as it is, or the new image would start on
+# the old database without the backup update.sh makes first.
+dbnew="vaultwarden/server@sha256:$(printf 'c%.0s' $(seq 64))"
+dbold="vaultwarden/server@sha256:$(printf 'd%.0s' $(seq 64))"
+export FAKE_DB_WANTS=$dbnew FAKE_GLITCHED=$t_tmp/docker-glitched
+# The glitch is armed when the installer starts on Vaultwarden's plan: the
+# next look at the containers (FAKE_GLITCH=any) or at an image (=inspect) fails.
+db_fake='glitch() { [ -n "${FAKE_GLITCH:-}" ] && [ -e "$FAKE_GLITCHED.armed" ] && [ ! -e "$FAKE_GLITCHED" ] || return 1
+  case "$FAKE_GLITCH:$1" in any:*|inspect:inspect) : >"$FAKE_GLITCHED"; echo "Cannot connect to the Docker daemon. Is the docker daemon running?" >&2 ;; *) return 1 ;; esac; }
+case "$*" in
+  *"stacks/vaultwarden/compose.yml config --format json") : >"$FAKE_GLITCHED.armed"; printf "{\"services\":{\"vaultwarden\":{\"container_name\":\"vaultwarden\",\"image\":\"%s\"}}}" "$FAKE_DB_WANTS"; exit 0 ;;
+  *"stacks/vaultwarden/compose.yml config") echo "    container_name: vaultwarden"; exit 0 ;;
+  "ps -a --format {{.Names}}") glitch ps && exit 1; [ -z "${FAKE_DB_RUNS:-}" ] || echo vaultwarden; exit 0 ;;
+  "inspect -f {{.Config.Image}} vaultwarden") glitch inspect && exit 1; [ -n "${FAKE_DB_RUNS:-}" ] || { echo "Error: No such object: vaultwarden" >&2; exit 1; }; echo "$FAKE_DB_RUNS"; exit 0 ;;
+  "inspect -f {{.State.Status}}"*" vaultwarden") echo "running healthy 0"; exit 0 ;;
+esac'
+db() { rm -f "$FAKE_GLITCHED" "$FAKE_GLITCHED.armed"; FAKE_DOCKER="$db_fake
+$FAKE_DOCKER" FAKE_DB_RUNS="$1" FAKE_GLITCH="$2" inst "${@:3}"; }
+: >"$FAKE_DOCKER_LOG"
+check "the first inventory fails, then Docker answers: an error" 1 "vaultwarden: left as it is" -- db "$dbold" any
+check "  says why" 0 "cannot tell which containers run which image" -- printf '%s' "$out"
+check "  Docker did answer again (the glitch was real, and only once)" 0 "" -- test -e "$FAKE_GLITCHED"
+check "  no compose up for this stack" 1 "" -- grep -E "stacks/vaultwarden/compose\.yml up -d" "$FAKE_DOCKER_LOG"
+check "  the other stacks start as before" 0 "" -- grep -E "compose/core\.yml up -d" "$FAKE_DOCKER_LOG"
+: >"$FAKE_DOCKER_LOG"
+check "the listing works, the image query fails once: an error" 1 "vaultwarden: left as it is" -- db "$dbold" inspect
+check "  no compose up for this stack" 1 "" -- grep -E "stacks/vaultwarden/compose\.yml up -d" "$FAKE_DOCKER_LOG"
+: >"$FAKE_DOCKER_LOG"
+check "the same on a dry run: says it" 1 "vaultwarden: left as it is" -- db "$dbold" any --dry-run
+refute "  does not plan to start it" "start: core immich vaultwarden"
+: >"$FAKE_DOCKER_LOG"
+check "Docker answers at once, an old image: held for update.sh" 0 "hold      for scripts/update.sh (new images): vaultwarden" -- db "$dbold" ""
+check "  no compose up for this stack" 1 "" -- grep -E "stacks/vaultwarden/compose\.yml up -d" "$FAKE_DOCKER_LOG"
+: >"$FAKE_DOCKER_LOG"
+check "a container proven missing (a new module): started" 0 "running and healthy:" -- db "" ""
+check "  compose up for this stack" 0 "" -- grep -E "stacks/vaultwarden/compose\.yml up -d" "$FAKE_DOCKER_LOG"
 
 echo "Immich's regenerated folders after a restore"
 lib=$B/data/immich/library

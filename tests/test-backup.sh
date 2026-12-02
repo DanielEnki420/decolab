@@ -250,14 +250,21 @@ off_run() { env DECOLAB_CONF="$t_tmp/restic.conf" "$@" "$t_root/scripts/backup-o
 # decolab") holds one complete snapshot 5a1b of host pi; this run's snapshot
 # is 9new: "backup --json" reports it (NEW_ID), "snapshots 9new" shows it on
 # host NEW_HOST (pi), "snapshots --tag decolab-unconfirmed/-partial" lists NEW.
-# "ls 9new DIR" lists the real DIR, as restic would have read it; "ls OTHER
+# "ls [--json] 9new DIR" lists the real DIR, as restic would have read it; "ls OTHER
 # DIR" says LS_OUT. SNAPSHOTS_ERR: the history comes with a complaint on stderr
-# and rc 0. BACKUP_MOVE=PATH: PATH leaves while restic starts (to PATH.raced).
+# and rc 0. BACKUP_MOVE=PATH: PATH leaves while restic starts (to PATH.raced);
+# BACKUP_REPLACE=file|link: a file or a link to it takes its place. "ls
+# --json" says each entry's type (on 9new as found on disk; in LS_OUT the
+# listed DIR itself is a dir, everything else a file).
 restic_says() {
   export FAKE_RESTIC='case $1 in
     backup) [ -z "${BACKUP_RC:-}" ] || exit "$BACKUP_RC"
       n=$(grep -c "^backup" "$FAKE_RESTIC_LOG"); [ "$n" -gt "${BACKUP_FAILS:-0}" ] || exit 1
       [ -z "${BACKUP_MOVE:-}" ] || mv "$BACKUP_MOVE" "$BACKUP_MOVE.raced"
+      case ${BACKUP_REPLACE:-} in
+        file) echo x >"$BACKUP_MOVE" ;;
+        link) ln -s "$BACKUP_MOVE.raced" "$BACKUP_MOVE" ;;
+      esac
       echo "{\"message_type\":\"status\",\"percent_done\":1}"
       echo "{\"message_type\":\"summary\",\"files_new\":2,\"snapshot_id\":\"${NEW_ID-9new}\"}" ;;
     forget) exit "${FORGET_RC:-0}" ;;
@@ -277,7 +284,17 @@ restic_says() {
       esac ;;
     dump) if [ -n "${DUMP_WRONG:-}" ]; then echo other; else cat "${@: -1}"; fi ;;
     ls) [ -z "${LS_RC:-}" ] || exit "$LS_RC"
-      if [ "$2" = 9new ]; then find "$3" 2>/dev/null || :; else printf "%s" "${LS_OUT-}"; fi ;;
+      json=; if [ "$2" = --json ]; then json=1; shift; fi
+      if [ "$2" = 9new ]; then list=$(find "$3" 2>/dev/null || :); else list=${LS_OUT-}; fi
+      [ -n "$json" ] || { printf "%s\n" "$list"; exit 0; }
+      echo "{\"id\":\"$2\",\"paths\":[],\"struct_type\":\"snapshot\"}"
+      while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        if [ "$2" = 9new ]; then
+          if [ -L "$p" ]; then t=symlink; elif [ -d "$p" ]; then t=dir; else t=file; fi
+        elif [ "$p" = "$3" ]; then t=dir; else t=file; fi
+        echo "{\"name\":\"n\",\"type\":\"$t\",\"path\":\"$p\",\"struct_type\":\"node\"}"
+      done <<<"$list" ;;
     check) printf "%s\n" "${CHECK_OUT-no errors were found}"; exit "${CHECK_RC:-0}" ;;
   esac'
 }
@@ -293,7 +310,7 @@ check "a good run: up" 0 "OK: snapshot of $now_stamp" -- off_run
 same "  Kuma got up" "$(kuma OFFSITE | cut -d' ' -f1)" "up"
 check "  the consistent local backup, photos and share" 0 "" -- grep -x -- "backup --json --tag decolab --tag decolab-unconfirmed --exclude-caches $backups/$now_stamp $data/immich/library/upload $data/immich/library/profile $data/nas" "$FAKE_RESTIC_LOG"
 check "  read back from this run's snapshot" 0 "" -- grep -x -- "dump 9new $backups/$now_stamp/config.tar.gz" "$FAKE_RESTIC_LOG"
-check "  its content checked in the snapshot, not on the disk" 0 "" -- grep -x -- "ls 9new $data/nas" "$FAKE_RESTIC_LOG"
+check "  its content checked in the snapshot, not on the disk" 0 "" -- grep -x -- "ls --json 9new $data/nas" "$FAKE_RESTIC_LOG"
 check "  then tagged complete" 0 "" -- grep -x -- "tag --add decolab-complete --remove decolab-unconfirmed 9new" "$FAKE_RESTIC_LOG"
 same "  in this order: back up, read back, tag, prune" "$(grep -v '^ls \|^snapshots --tag decolab --json$' "$FAKE_RESTIC_LOG" | cut -d' ' -f1 | tr '\n' ' ')" "backup snapshots dump tag forget "
 check "  never a live database directory" 1 "" -- grep -E "^backup .*($data/pihole|$data/vaultwarden|$data/uptime-kuma|immich/postgres|thumbs)" "$FAKE_RESTIC_LOG"
@@ -328,7 +345,7 @@ $data/nas/doc.txt
 "
 check "  says what to do if it is empty on purpose" 0 "touch DIR/.decolab-keep" -- printf '%s' "$out"
 check "  nothing pruned" 1 "" -- grep -q "^forget" "$FAKE_RESTIC_LOG"
-check "  compared with the last complete snapshot" 0 "" -- grep -x -- "ls 5a1b $data/nas" "$FAKE_RESTIC_LOG"
+check "  compared with the last complete snapshot" 0 "" -- grep -x -- "ls --json 5a1b $data/nas" "$FAKE_RESTIC_LOG"
 check "  the snapshot retagged partial" 0 "" -- grep -x -- "tag --add decolab-partial --remove decolab-unconfirmed 9new" "$FAKE_RESTIC_LOG"
 : >"$FAKE_RESTIC_LOG"
 check "the share is empty, the history cannot be read: down" 1 "$data/nas (EMPTY, and the snapshot history cannot be read in full)" -- off_run SNAPSHOTS_RC= FAKE_RESTIC="case \"\$*\" in \"snapshots --tag decolab --json\") exit 1 ;; esac
@@ -350,13 +367,13 @@ other='[{"id":"5a1b","hostname":"pi","time":"2026-11-03T04:10:00Z","tags":["deco
 check "the share is empty; compared with this host's complete snapshot, not another's" 1 "$data/nas (EMPTY" -- off_run SNAPSHOTS="$other" LS_OUT="$data/nas
 $data/nas/doc.txt
 "
-check "  never with the other host's" 1 "" -- grep -q "^ls o1 " "$FAKE_RESTIC_LOG"
+check "  never with the other host's" 1 "" -- grep -q "^ls --json o1 " "$FAKE_RESTIC_LOG"
 rmdir "$data/nas" && mv "$data/nas.away" "$data/nas"
 : >"$FAKE_RESTIC_LOG"
 check "library/ is optional (Immich's storage template off): up" 0 "OK: snapshot" -- off_run
 same "  Kuma up again" "$(kuma OFFSITE | cut -d' ' -f1)" "up"
 check "  ... and pruned" 0 "" -- grep -q "^forget" "$FAKE_RESTIC_LOG"
-check "  a full folder is not compared with the history" 1 "" -- grep -q "^ls 5a1b .*$data/nas$" "$FAKE_RESTIC_LOG"
+check "  a full folder is not compared with the history" 1 "" -- grep -q "^ls --json 5a1b .*$data/nas$" "$FAKE_RESTIC_LOG"
 : >"$FAKE_RESTIC_LOG"
 check "library/ gone, the last complete snapshot had files in it: down" 1 "$data/immich/library/library (GONE, the off-site copy has files in it)" -- off_run LS_OUT="$data/immich/library/library
 $data/immich/library/library/1.jpg
@@ -383,14 +400,22 @@ racing='[{"id":"9new","hostname":"pi","time":"2026-11-05T04:10:00Z","tags":["dec
 : >"$FAKE_RESTIC_LOG"
 check "another host's newer snapshot in the list: up" 0 "OK: snapshot" -- off_run NEW="$racing"
 check "  this run's snapshot tagged complete" 0 "" -- grep -x -- "tag --add decolab-complete --remove decolab-unconfirmed 9new" "$FAKE_RESTIC_LOG"
-check "  never the other host's" 1 "" -- grep -E "^(tag|dump|ls) o9( |$)" "$FAKE_RESTIC_LOG"
+check "  never the other host's" 1 "" -- grep -E "^(tag|dump|ls|ls --json) o9( |$)" "$FAKE_RESTIC_LOG"
 # a folder that leaves while restic starts is not in the snapshot at all:
 # with no files in the history (a first backup) it must not pass as "empty"
 : >"$FAKE_RESTIC_LOG"
-check "the share leaves while restic starts, first backup: down" 1 "$data/nas (NOT IN the new snapshot" -- off_run BACKUP_MOVE="$data/nas"
+check "the share leaves while restic starts, first backup: down" 1 "$data/nas (NOT IN the new snapshot as a folder" -- off_run BACKUP_MOVE="$data/nas"
 check "  nothing pruned" 1 "" -- grep -q "^forget" "$FAKE_RESTIC_LOG"
 check "  never tagged complete" 1 "" -- grep -q "^tag --add decolab-complete" "$FAKE_RESTIC_LOG"
 mv "$data/nas.raced" "$data/nas"
+# a file or a link in its place is in the snapshot, but it is not the share
+for kind in file link; do
+  : >"$FAKE_RESTIC_LOG"
+  check "a $kind takes the share's place while restic starts, first backup: down" 1 "$data/nas (NOT IN the new snapshot as a folder" -- off_run BACKUP_MOVE="$data/nas" BACKUP_REPLACE=$kind
+  check "  nothing pruned" 1 "" -- grep -q "^forget" "$FAKE_RESTIC_LOG"
+  check "  never tagged complete" 1 "" -- grep -q "^tag --add decolab-complete" "$FAKE_RESTIC_LOG"
+  rm -f "$data/nas" && mv "$data/nas.raced" "$data/nas"
+done
 : >"$FAKE_RESTIC_LOG"
 check "read-back differs: down" 1 "read-back failed" -- off_run DUMP_WRONG=1
 check "  never tagged complete, nothing pruned" 1 "" -- grep -qE "^(tag|forget)" "$FAKE_RESTIC_LOG"

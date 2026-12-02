@@ -34,8 +34,9 @@
 #     never look at another host's
 #   - config.tar.gz comes back from the new snapshot bit for bit: the folder
 #     is really in it and can be read
-#   - every data folder is IN THE NEW SNAPSHOT (a folder that goes away
-#     while restic runs is not: restic ls then says nothing at all) and has
+#   - every data folder is IN THE NEW SNAPSHOT AS A FOLDER (one that goes
+#     away while restic runs is not in it at all, and a file or a link that
+#     took its place is no folder) and has
 #     files in it, unless this host's
 #     last complete snapshot had none there either (read in full: a history
 #     restic reads only in part counts as unreadable)
@@ -194,11 +195,27 @@ for s in reversed(done[-1:] or snaps):  # restic lists the oldest first
   history_read=1
 }
 # has_files SNAPSHOT DIR - 0: files in DIR, 1: none, 2: cannot be listed,
-# 3: DIR itself is not in the snapshot (restic ls then says nothing, rc 0)
+# 3: DIR is not in the snapshot as a folder: not there at all (restic ls then
+# says nothing, rc 0), or a file or a link took its place while restic ran
 has_files() {
-  "$restic" ls "$1" "$2" >"$tmp/ls" 2>/dev/null || return 2
-  grep -qxF -- "$2" "$tmp/ls" || return 3
-  grep -qF -- "$2/" "$tmp/ls"
+  "$restic" ls --json "$1" "$2" >"$tmp/ls" 2>/dev/null || return 2
+  python3 -I -c 'import json, sys
+d, kind, inside = sys.argv[1], None, False
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    try:
+        n = json.loads(line)
+    except ValueError:
+        sys.exit(2)
+    p = n.get("path") if isinstance(n, dict) else None
+    if not isinstance(p, str):
+        continue  # the snapshot itself
+    if p == d:
+        kind = n.get("type")
+    elif p.startswith(d + "/"):
+        inside = True
+sys.exit(0 if kind == "dir" and inside else 1 if kind == "dir" else 3)' "$2" <"$tmp/ls"
 }
 # had_files DIR - 0: the history has files in DIR, 1: it has none, 2: the
 # history cannot be read (then nobody can say the empty folder is normal)
@@ -223,7 +240,7 @@ for d in "${paths[@]:1}"; do
       # it was there when the script looked, and gone when restic read it
       case $optional in
         *" $d "*) gone+=("$d") ;;
-        *) missing="$missing $d (NOT IN the new snapshot: it went away while restic ran)" ;;
+        *) missing="$missing $d (NOT IN the new snapshot as a folder: it went away or was replaced while restic ran)" ;;
       esac
       continue
       ;;

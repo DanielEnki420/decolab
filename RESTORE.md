@@ -40,8 +40,12 @@ Another machine sharing the repository keeps its own.
 
 Snapshots made by v0.3.1 or before carry only the tag `decolab` and are never
 dropped automatically (some may be partial copies). Once complete snapshots
-cover the time you want to keep, remove them by hand:
-`restic -r REPOSITORY forget --tag decolab --keep-tag decolab-complete --keep-tag decolab-partial --keep-tag decolab-unconfirmed --prune`.
+cover the time you want to keep, remove them by hand, for one Pi at a time
+(`HOST`: its host name, the `Host` column of `snapshots`):
+`restic -r REPOSITORY forget --host HOST --tag decolab --keep-tag decolab-complete --keep-tag decolab-partial --keep-tag decolab-unconfirmed --group-by host --prune`.
+`--host` keeps another Pi's snapshots in the same repository; `--group-by
+host` puts that Pi's old and new snapshots in one group, so restic does not
+refuse because an old one is the last of its own group.
 
 Not backed up, on purpose: Pi-hole's query history, Prometheus' metrics,
 Immich's thumbnails and transcoded videos (Immich makes them again).

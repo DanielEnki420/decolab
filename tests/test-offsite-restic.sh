@@ -33,8 +33,10 @@ sed "s#^RESTIC_REPOSITORY=.*#RESTIC_REPOSITORY=$repo#" "$DECOLAB_CONF" >"$t_tmp/
 # Every restic call the script makes is logged, then handed to the real one.
 # FAIL_HISTORY=1: the look into the history fails. RACE_MOVE=PATH: PATH is
 # moved away just before "restic backup" starts (after the script looked).
-# RACE_OTHER=1: right after this run's backup, another host makes a snapshot
-# with the same tags (a second Pi sharing the repository).
+# RACE_REPLACE=file|link: a file, or a link to the moved folder, takes
+# RACE_MOVE's place. RACE_OTHER=1: right after this run's backup, another
+# host makes a snapshot with the same tags (a second Pi sharing the
+# repository).
 mkdir -p "$t_tmp/bin"
 log=$t_tmp/restic-calls.log
 cat >"$t_tmp/bin/restic" <<EOF
@@ -43,7 +45,13 @@ printf '%s\n' "\$*" >>"$log"
 if [ -n "\${FAIL_HISTORY:-}" ]; then
   case "\$*" in "snapshots --tag decolab --json"|ls*) echo "Fatal: unable to open repository" >&2; exit 1 ;; esac
 fi
-if [ -n "\${RACE_MOVE:-}" ] && [ "\$1" = backup ]; then mv "\$RACE_MOVE" "$t_tmp/raced"; fi
+if [ -n "\${RACE_MOVE:-}" ] && [ "\$1" = backup ]; then
+  mv "\$RACE_MOVE" "$t_tmp/raced"
+  case \${RACE_REPLACE:-} in
+    file) echo x >"\$RACE_MOVE" ;;
+    link) ln -s "$t_tmp/raced" "\$RACE_MOVE" ;;
+  esac
+fi
 "$real_restic" "\$@"
 rc=\$?
 if [ -n "\${RACE_OTHER:-}" ] && [ "\$1" = backup ]; then
@@ -165,8 +173,10 @@ tags() { rr snapshots --json | python3 -I -c 'import json, sys; print(" ".join(s
 # the partial snapshot of the red night after the upgrade is older than the
 # first complete one: dropped already; v0.3.1's two are still there
 same "the partial snapshot before the first complete one is dropped, v0.3.1's kept" "$(tags)" "decolab decolab decolab,decolab-complete"
-drop=$(grep -oE 'restic -r REPOSITORY forget --tag decolab --keep-tag[^`]*' "$t_root/RESTORE.md" | head -1)
+# shellcheck disable=SC2016 # the backquotes are Markdown, not a command
+drop=$(grep -oE 'restic -r REPOSITORY forget [^`]*--keep-tag decolab-complete[^`]*' "$t_root/RESTORE.md" | head -1)
 same "RESTORE.md says how to drop v0.3.1's snapshots" "$([ -n "$drop" ] && echo yes)" yes
+drop=${drop//HOST/$(uname -n)}
 read -r -a drop_args <<<"${drop#restic -r REPOSITORY }" # split as a shell would
 check "  that command runs" 0 "" -- env RESTIC_REPOSITORY="$repo" "$real_restic" "${drop_args[@]}"
 same "  only the old snapshots are gone" "$(tags)" "decolab,decolab-complete"
@@ -241,10 +251,16 @@ check "a complete night here" 0 "OK: snapshot of $stamp" -- off_run
 same "  the other host's four partial snapshots are all still there" "$(rr snapshots --host other-host --json | python3 -I -c 'import json, sys; print(len(json.load(sys.stdin)))')" 4
 
 echo "review 2: another host's snapshot lands while this one runs"
+count() { rr snapshots "$@" --json | python3 -I -c 'import json, sys; print(len(json.load(sys.stdin)))'; }
+second="a file new tonight, $(date +%s)"
+printf '%s\n' "$second" >"$data/nas/second.txt"
 : >"$log"
-check "a night here, the other host right after: up" 0 "OK: snapshot of $stamp" -- off_run RACE_OTHER=1
-same "  the other host's new snapshot is not tagged complete" "$(rr snapshots --host other-host --tag decolab-complete --json | python3 -I -c 'import json, sys; print(len(json.load(sys.stdin)))')" 0
-same "  this host's is" "$(rr snapshots --host "$(uname -n)" --tag decolab-complete --json | python3 -I -c 'import json, sys; print(len(json.load(sys.stdin)))')" 2
+check "a night here with a new file, the other host right after: up" 0 "OK: snapshot of $stamp" -- off_run RACE_OTHER=1
+check "  the documented restore works" 0 "" -- restore "$t_tmp/restore"
+same "  ... and brings tonight's new file: this run's snapshot was confirmed" "$(cat "$t_tmp/restore$data/nas/second.txt" 2>/dev/null)" "$second"
+same "  the other host's new snapshot is still there, unconfirmed" "$(count --host other-host --tag decolab-unconfirmed)" 1
+same "  ... and not complete" "$(count --host other-host --tag decolab-complete)" 0
+rm -f "$data/nas/second.txt"
 
 echo "review 2: the share leaves while restic starts, on the very first backup"
 rm -rf "$repo" && rr init -q
@@ -257,5 +273,24 @@ check "  says why" 0 "" -- bash -c 'case $1 in *"NOT IN the new snapshot"*|*"res
 check "  nothing pruned" 1 "" -- grep -q "^forget" "$log"
 same "  no snapshot tagged complete" "$(rr snapshots --tag decolab-complete --json | python3 -I -c 'import json, sys; print(len(json.load(sys.stdin)))')" 0
 mv "$t_tmp/raced" "$data/nas"
+
+echo "review 3: a file or a link takes the share's place, on the very first backup"
+for kind in file link; do
+  rm -rf "$repo" && rr init -q
+  : >"$log"
+  check "a $kind instead of the share: red" 1 "$data/nas (NOT IN the new snapshot as a folder" -- off_run RACE_MOVE="$data/nas" RACE_REPLACE=$kind
+  check "  nothing pruned" 1 "" -- grep -q "^forget" "$log"
+  same "  the snapshot stays partial" "$(tags)" "decolab,decolab-partial"
+  rm -f "$data/nas" && mv "$t_tmp/raced" "$data/nas"
+done
+
+echo "review 3: the hand-made drop of v0.3.1's snapshots keeps another Pi's"
+rm -rf "$repo" && rr init -q
+check "the other Pi: a v0.3.1 snapshot" 0 "" -- rr backup -q --host other-host --tag decolab "$data/nas"
+check "this Pi: a v0.3.1 snapshot" 0 "" -- v031
+check "a complete night here" 0 "OK: snapshot of $stamp" -- off_run
+check "RESTORE.md's drop command for this host runs" 0 "" -- env RESTIC_REPOSITORY="$repo" "$real_restic" "${drop_args[@]}"
+same "  the other Pi's old snapshot is still there" "$(count --host other-host --tag decolab)" 1
+same "  this Pi's old one is gone, its complete one kept" "$(rr snapshots --host "$(uname -n)" --json | python3 -I -c 'import json, sys; print(" ".join(",".join(s.get("tags") or []) for s in json.load(sys.stdin)))')" "decolab,decolab-complete"
 
 t_finish
